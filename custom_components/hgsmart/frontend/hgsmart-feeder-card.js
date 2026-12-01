@@ -80,6 +80,7 @@ const DEFAULT_CONFIG = {
   icon: "mdi:cat",
   show_header: true,
   show_grams: true,
+  segmented_progress_bar: false,
   confirm_manual_feed: false,
   show_disabled_schedules: false,
   activity_log_limit: 8,
@@ -735,7 +736,7 @@ class HGSmartFeederCard extends HTMLElement {
     const use24h = Boolean(this._config.use_24h_time);
 
     let barHtml = "";
-    if (todayMeals.length > 0 && plannedTotal > 0) {
+    if (this._config.segmented_progress_bar && todayMeals.length > 0 && plannedTotal > 0) {
       let remaining = dispensed;
       const colSpec = todayMeals.map((m) => `${m.portions}fr`).join(" ");
       const segsHtml = todayMeals
@@ -748,8 +749,15 @@ class HGSmartFeederCard extends HTMLElement {
         .join("");
       barHtml = `<div class="seg-bar" style="grid-template-columns:${colSpec}">${segsHtml}</div>`;
     } else {
-      const pct = dispensed > 0 ? 100 : 0;
-      barHtml = `<div class="seg-bar" style="grid-template-columns:1fr"><div class="seg"><div class="seg-fill" style="width:${pct}%"></div></div></div>`;
+      const pct = plannedTotal > 0
+        ? Math.min(100, Math.round((dispensed / plannedTotal) * 100))
+        : dispensed > 0
+        ? 100
+        : 0;
+      const barTitle = plannedTotal > 0
+        ? `${dispensed} / ${plannedTotal} portions (${pct}%)`
+        : `${dispensed} portions`;
+      barHtml = `<div class="seg-bar" style="grid-template-columns:1fr"><div class="seg" title="${escapeHtml(barTitle)}"><div class="seg-fill" style="width:${pct}%"></div></div></div>`;
     }
 
     const dispensedG =
@@ -2608,6 +2616,7 @@ const OPTIONS_SCHEMA = [
     type: "grid",
     schema: [
       { name: "show_grams", selector: { boolean: {} } },
+      { name: "segmented_progress_bar", selector: { boolean: {} } },
       { name: "confirm_manual_feed", selector: { boolean: {} } },
       { name: "show_disabled_schedules", selector: { boolean: {} } },
       { name: "use_24h_time", selector: { boolean: {} } },
@@ -2629,6 +2638,7 @@ const EDITOR_LABELS = {
   accent_color: "Primary Accent Color",
   stats_color: "Eating Stats Accent Color",
   show_grams: "Show Weight Estimates (grams)",
+  segmented_progress_bar: "Segmented Per-Meal Progress Bar",
   confirm_manual_feed: "Require Extra Confirmation in Feed Modal",
   show_disabled_schedules: "Show Inactive Slots by Default in Feeding Plan",
   use_24h_time: "Use 24-Hour Time Format",
