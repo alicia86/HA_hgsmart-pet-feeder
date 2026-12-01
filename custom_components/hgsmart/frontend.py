@@ -1,4 +1,3 @@
-+-+.
 """Frontend Lovelace card registration for HGSmart Pet Feeder."""
 from __future__ import annotations
 
