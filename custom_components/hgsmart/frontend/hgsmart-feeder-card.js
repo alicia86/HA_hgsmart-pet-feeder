@@ -3,24 +3,149 @@ const EDITOR_TYPE = "hgsmart-feeder-card-editor";
 const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const WEEKDAY_SHORT = ["M", "T", "W", "T", "F", "S", "S"];
 
+const DEFAULT_SECTIONS = [
+  {
+    id: "status_chips",
+    label: "Status Chips",
+    description: "Battery, Hopper / Food Remaining, Desiccant",
+    enabled: true,
+    collapsible: false,
+    collapsed: false,
+  },
+  {
+    id: "daily_progress",
+    label: "Daily Intake Progress",
+    description: "Dispensed portions & grams vs. scheduled total",
+    enabled: true,
+    collapsible: false,
+    collapsed: false,
+  },
+  {
+    id: "manual_feed",
+    label: "Quick Manual Feed",
+    description: "Portion stepper and Feed Now button",
+    enabled: true,
+    collapsible: false,
+    collapsed: false,
+  },
+  {
+    id: "schedules",
+    label: "Feeding Schedule",
+    description: "Meal timers, weekday pills, inline editor & + Add",
+    enabled: true,
+    collapsible: true,
+    collapsed: false,
+  },
+  {
+    id: "lid_controls",
+    label: "RFID Lid Controls (SF35)",
+    description: "Open/Close buttons, Lid Mode, Speed & Delay",
+    enabled: true,
+    collapsible: true,
+    collapsed: false,
+  },
+  {
+    id: "eating_stats",
+    label: "Eating & Feed Stats",
+    description: "Meal count, durations & last feed timestamps",
+    enabled: true,
+    collapsible: true,
+    collapsed: false,
+  },
+  {
+    id: "settings",
+    label: "Device Settings",
+    description: "Meal Call, Grams/Portion, Lockout & Desiccant Reset",
+    enabled: true,
+    collapsible: true,
+    collapsed: true,
+  },
+  {
+    id: "activity_log",
+    label: "Today's Activity Log",
+    description: "Color-coded timeline of feedings and pet visits",
+    enabled: true,
+    collapsible: true,
+    collapsed: false,
+  },
+];
+
+const SECTION_META = Object.fromEntries(DEFAULT_SECTIONS.map((s) => [s.id, s]));
+
+const LEGACY_SECTION_KEYS = [
+  "show_status_chips",
+  "show_daily_progress",
+  "show_manual_feed",
+  "show_schedules",
+  "show_lid_controls",
+  "show_eating_stats",
+  "show_settings",
+  "show_activity_log",
+];
+
 const DEFAULT_CONFIG = {
   title: "",
   device_id: "",
   show_header: true,
-  show_status_chips: true,
-  show_daily_progress: true,
   show_grams: true,
-  show_manual_feed: true,
   confirm_manual_feed: false,
-  show_schedules: true,
   show_disabled_schedules: false,
-  show_lid_controls: true,
-  show_eating_stats: true,
-  show_settings: true,
-  show_activity_log: true,
   activity_log_limit: 8,
   use_24h_time: false,
 };
+
+function cloneDefaultSections() {
+  return DEFAULT_SECTIONS.map(({ id, enabled, collapsible, collapsed }) => ({
+    id,
+    enabled,
+    collapsible,
+    collapsed,
+  }));
+}
+
+function normalizeSections(config) {
+  const cfg = config || {};
+  if (Array.isArray(cfg.sections) && cfg.sections.length > 0) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of cfg.sections) {
+      const id = typeof raw === "string" ? raw : raw?.id;
+      const meta = SECTION_META[id];
+      if (!meta || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        enabled: raw?.enabled !== undefined ? Boolean(raw.enabled) : meta.enabled,
+        collapsible:
+          raw?.collapsible !== undefined ? Boolean(raw.collapsible) : meta.collapsible,
+        collapsed: raw?.collapsed !== undefined ? Boolean(raw.collapsed) : meta.collapsed,
+      });
+    }
+    for (const meta of DEFAULT_SECTIONS) {
+      if (!seen.has(meta.id)) {
+        out.push({
+          id: meta.id,
+          enabled: meta.enabled,
+          collapsible: meta.collapsible,
+          collapsed: meta.collapsed,
+        });
+      }
+    }
+    return out;
+  }
+
+  return DEFAULT_SECTIONS.map((meta) => {
+    const legacyKey = `show_${meta.id}`;
+    const enabled =
+      cfg[legacyKey] !== undefined ? Boolean(cfg[legacyKey]) : meta.enabled;
+    return {
+      id: meta.id,
+      enabled,
+      collapsible: meta.collapsible,
+      collapsed: meta.collapsed,
+    };
+  });
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -32,7 +157,6 @@ function escapeHtml(value) {
 }
 
 function getTodayWeekdayKey() {
-  // JS getDay(): 0=Sun..6=Sat -> map to WEEKDAYS ["mon".."sun"]
   const idx = (new Date().getDay() + 6) % 7;
   return WEEKDAYS[idx];
 }
@@ -124,11 +248,11 @@ class HGSmartFeederCard extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._config = { ...DEFAULT_CONFIG };
+    this._config = { ...DEFAULT_CONFIG, sections: cloneDefaultSections() };
     this._hass = null;
     this._editingSlot = null;
     this._draft = null;
-    this._settingsOpen = false;
+    this._sectionOpen = new Map();
     this._confirmFeedPending = false;
     this._confirmFeedTimer = null;
     this._confirmDesiccantPending = false;
@@ -141,10 +265,10 @@ class HGSmartFeederCard extends HTMLElement {
   }
 
   static getStubConfig(hass) {
-    const deviceId = findFirstHGSmartDeviceId(hass);
     return {
       ...DEFAULT_CONFIG,
-      device_id: deviceId,
+      device_id: findFirstHGSmartDeviceId(hass),
+      sections: cloneDefaultSections(),
     };
   }
 
@@ -159,6 +283,12 @@ class HGSmartFeederCard extends HTMLElement {
     ) {
       this._config.activity_log_limit = DEFAULT_CONFIG.activity_log_limit;
     }
+    this._sections = normalizeSections(this._config);
+    // Reset initial collapse state when config changes explicitly
+    this._sectionOpen.clear();
+    for (const sec of this._sections) {
+      this._sectionOpen.set(sec.id, !sec.collapsed);
+    }
     this._lastStateSig = "";
     this._render();
   }
@@ -171,7 +301,6 @@ class HGSmartFeederCard extends HTMLElement {
         this._config = { ...this._config, device_id: autoId };
       }
     }
-    // Avoid interrupting user typing inside an active input
     const active = this.shadowRoot?.activeElement;
     if (active && (active.tagName === "INPUT" || active.tagName === "SELECT")) {
       return;
@@ -185,12 +314,19 @@ class HGSmartFeederCard extends HTMLElement {
   }
 
   getCardSize() {
-    let size = 3;
-    if (this._config.show_schedules) size += 3;
-    if (this._config.show_lid_controls) size += 2;
-    if (this._config.show_eating_stats) size += 1;
-    if (this._config.show_activity_log) size += 3;
-    return size;
+    const sections = this._sections || normalizeSections(this._config);
+    let size = this._config.show_header ? 1 : 0;
+    for (const sec of sections) {
+      if (!sec.enabled) continue;
+      if (sec.collapsible && !this._isSectionOpen(sec)) {
+        size += 1;
+      } else if (sec.id === "schedules" || sec.id === "activity_log") {
+        size += 3;
+      } else {
+        size += 1;
+      }
+    }
+    return Math.max(2, size);
   }
 
   getGridOptions() {
@@ -200,11 +336,19 @@ class HGSmartFeederCard extends HTMLElement {
     };
   }
 
+  _isSectionOpen(sec) {
+    if (!sec.collapsible) return true;
+    if (this._sectionOpen.has(sec.id)) {
+      return Boolean(this._sectionOpen.get(sec.id));
+    }
+    return !sec.collapsed;
+  }
+
   _resolveDeviceAndEntities() {
     const empty = { device: null, deviceId: "", entities: {}, schedules: [] };
     if (!this._hass?.states) return empty;
 
-    let deviceId = this._config.device_id || findFirstHGSmartDeviceId(this._hass);
+    const deviceId = this._config.device_id || findFirstHGSmartDeviceId(this._hass);
     if (!deviceId) return empty;
 
     const device = this._hass.devices?.[deviceId] || null;
@@ -276,12 +420,15 @@ class HGSmartFeederCard extends HTMLElement {
 
   _buildStateSignature(resolved) {
     if (!this._hass?.states) return "";
+    const openSig = Array.from(this._sectionOpen.entries())
+      .map(([k, v]) => `${k}:${v}`)
+      .join(",");
     const parts = [
       resolved.deviceId,
       JSON.stringify(this._config),
+      openSig,
       String(this._editingSlot),
       JSON.stringify(this._draft),
-      String(this._settingsOpen),
       String(this._confirmFeedPending),
       String(this._confirmDesiccantPending),
     ];
@@ -337,6 +484,44 @@ class HGSmartFeederCard extends HTMLElement {
     return base;
   }
 
+  _renderSectionWrapper(sec, { title, titleEntityId = "", summary = "", actionsHtml = "", showTitleWhenFixed = true, bodyHtml }) {
+    if (!bodyHtml) return "";
+    const isOpen = this._isSectionOpen(sec);
+    const titleHtml = titleEntityId
+      ? `<button type="button" class="link-btn sec-title" data-more-info="${escapeHtml(titleEntityId)}">${escapeHtml(title)}</button>`
+      : `<span class="sec-title">${escapeHtml(title)}</span>`;
+
+    if (sec.collapsible) {
+      return `
+        <div class="section">
+          <div class="sec-head ${isOpen ? "" : "sec-head-collapsed"}">
+            <button type="button" class="accordion-btn" data-action="toggle-section" data-section="${escapeHtml(sec.id)}" aria-expanded="${isOpen}">
+              <span class="sec-title">${escapeHtml(title)}</span>
+              ${summary ? `<span class="summary-pill">${escapeHtml(summary)}</span>` : ""}
+              <ha-icon class="chev" icon="${isOpen ? "mdi:chevron-up" : "mdi:chevron-down"}"></ha-icon>
+            </button>
+            ${actionsHtml ? `<div class="sec-actions">${actionsHtml}</div>` : ""}
+          </div>
+          ${isOpen ? `<div class="sec-body">${bodyHtml}</div>` : ""}
+        </div>
+      `;
+    }
+
+    const headerRow =
+      showTitleWhenFixed || actionsHtml
+        ? `<div class="sec-head">${showTitleWhenFixed ? titleHtml : "<span></span>"}${
+            actionsHtml ? `<div class="sec-actions">${actionsHtml}</div>` : ""
+          }</div>`
+        : "";
+
+    return `
+      <div class="section">
+        ${headerRow}
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
   _renderHeader(device, entities) {
     if (!this._config.show_header) return "";
     const title =
@@ -352,7 +537,7 @@ class HGSmartFeederCard extends HTMLElement {
     const pills = [];
     if (lowFoodSt && lowFoodSt.state === "on") {
       pills.push(
-        `<button class="pill pill-danger" data-more-info="${escapeHtml(entities.low_food)}" title="Low Food Alert">
+        `<button type="button" class="pill pill-danger" data-more-info="${escapeHtml(entities.low_food)}" title="Low Food Alert">
           <ha-icon icon="mdi:alert-circle"></ha-icon> Low Food
         </button>`
       );
@@ -360,7 +545,7 @@ class HGSmartFeederCard extends HTMLElement {
     if (lidSt && lidSt.state !== "unavailable" && lidSt.state !== "unknown") {
       const lidOpen = lidSt.state === "on";
       pills.push(
-        `<button class="pill ${lidOpen ? "pill-accent" : "pill-neutral"}" data-more-info="${escapeHtml(entities.lid)}" title="Lid Status">
+        `<button type="button" class="pill ${lidOpen ? "pill-accent" : "pill-neutral"}" data-more-info="${escapeHtml(entities.lid)}" title="Lid Status">
           <ha-icon icon="${lidOpen ? "mdi:door-open" : "mdi:door-closed"}"></ha-icon>
           ${lidOpen ? "Lid Open" : "Lid Closed"}
         </button>`
@@ -368,7 +553,7 @@ class HGSmartFeederCard extends HTMLElement {
     }
     if (onlineSt) {
       pills.push(
-        `<button class="pill ${isOnline ? "pill-ok" : "pill-danger"}" data-more-info="${escapeHtml(entities.online)}">
+        `<button type="button" class="pill ${isOnline ? "pill-ok" : "pill-danger"}" data-more-info="${escapeHtml(entities.online)}">
           <span class="dot ${isOnline ? "dot-ok" : "dot-off"}"></span>
           ${isOnline ? "Online" : "Offline"}
         </button>`
@@ -392,9 +577,9 @@ class HGSmartFeederCard extends HTMLElement {
     `;
   }
 
-  _renderStatusChips(entities) {
-    if (!this._config.show_status_chips) return "";
+  _renderStatusChips(sec, entities) {
     const chips = [];
+    const summaryParts = [];
 
     const batSt = this._stateObj(entities.battery);
     const batChg = this._stateObj(entities.battery_charging);
@@ -408,6 +593,7 @@ class HGSmartFeederCard extends HTMLElement {
         ? "mdi:battery-outline"
         : "mdi:battery";
       chips.push(this._chipHtml(entities.battery, icon, "Battery", val, charging ? "ok" : ""));
+      summaryParts.push(val);
     }
 
     const lowFoodSt = this._stateObj(entities.low_food);
@@ -422,6 +608,7 @@ class HGSmartFeederCard extends HTMLElement {
           isLow ? "danger" : "ok"
         )
       );
+      summaryParts.push(isLow ? "Low Food" : "OK");
     } else {
       const remSt = this._stateObj(entities.food_remaining);
       if (remSt && remSt.state !== "unavailable" && remSt.state !== "unknown") {
@@ -435,6 +622,7 @@ class HGSmartFeederCard extends HTMLElement {
             pct <= 15 ? "warn" : ""
           )
         );
+        summaryParts.push(`${remSt.state}%`);
       }
     }
 
@@ -453,12 +641,17 @@ class HGSmartFeederCard extends HTMLElement {
     }
 
     if (!chips.length) return "";
-    return `<div class="chips">${chips.join("")}</div>`;
+    return this._renderSectionWrapper(sec, {
+      title: "Status",
+      summary: summaryParts.join(" · "),
+      showTitleWhenFixed: false,
+      bodyHtml: `<div class="chips">${chips.join("")}</div>`,
+    });
   }
 
   _chipHtml(entityId, icon, label, value, tone = "") {
     return `
-      <button class="chip ${tone ? `chip-${tone}` : ""}" data-more-info="${escapeHtml(entityId)}">
+      <button type="button" class="chip ${tone ? `chip-${tone}` : ""}" data-more-info="${escapeHtml(entityId)}">
         <ha-icon icon="${escapeHtml(icon)}"></ha-icon>
         <span class="chip-label">${escapeHtml(label)}</span>
         <span class="chip-val">${escapeHtml(value)}</span>
@@ -466,8 +659,7 @@ class HGSmartFeederCard extends HTMLElement {
     `;
   }
 
-  _renderDailyProgress(entities, schedules) {
-    if (!this._config.show_daily_progress) return "";
+  _renderDailyProgress(sec, entities, schedules) {
     const todayPortionsSt = this._stateObj(entities.today_portions);
     const todayFoodSt = this._stateObj(entities.today_food);
     if (!todayPortionsSt) return "";
@@ -513,24 +705,37 @@ class HGSmartFeederCard extends HTMLElement {
     if (manualPortionsAttr !== undefined) breakdownParts.push(`${manualPortionsAttr} manual`);
     const breakdown = breakdownParts.length ? breakdownParts.join(" · ") : "";
 
-    return `
-      <div class="section progress-box">
-        <div class="progress-head">
-          <button class="link-btn" data-more-info="${escapeHtml(entities.today_portions)}">
-            Today's Intake
-          </button>
-          <span class="progress-val">${escapeHtml(rightText)}</span>
-        </div>
+    const bodyHtml = `
+      <div class="progress-box">
+        ${
+          !sec.collapsible
+            ? `<div class="progress-head">
+                <button type="button" class="link-btn" data-more-info="${escapeHtml(entities.today_portions)}">Today's Intake</button>
+                <span class="progress-val">${escapeHtml(rightText)}</span>
+              </div>`
+            : `<div class="progress-head">
+                <span class="micro-note">${escapeHtml(breakdown || "Daily dispensed total")}</span>
+                <span class="progress-val">${escapeHtml(rightText)}</span>
+              </div>`
+        }
         <div class="progress-track">
           <div class="progress-fill" style="width: ${pct}%"></div>
         </div>
-        ${breakdown ? `<div class="progress-sub">${escapeHtml(breakdown)}</div>` : ""}
+        ${!sec.collapsible && breakdown ? `<div class="progress-sub">${escapeHtml(breakdown)}</div>` : ""}
       </div>
     `;
+
+    return this._renderSectionWrapper(sec, {
+      title: "Today's Intake",
+      titleEntityId: entities.today_portions,
+      summary: planned > 0 ? `${dispensed}/${planned}` : `${dispensed} portions`,
+      showTitleWhenFixed: false,
+      bodyHtml,
+    });
   }
 
-  _renderManualFeed(entities) {
-    if (!this._config.show_manual_feed || !entities.feed) return "";
+  _renderManualFeed(sec, entities) {
+    if (!entities.feed) return "";
     const portionsSt = this._stateObj(entities.manual_feed_portions);
     const feedSt = this._stateObj(entities.feed);
     const val = portionsSt ? Math.round(Number(portionsSt.state) || 1) : 1;
@@ -543,37 +748,42 @@ class HGSmartFeederCard extends HTMLElement {
         ? ` · ${Math.round(val * gpp * 10) / 10}g`
         : "";
 
-    const feedBtnLabel = this._confirmFeedPending
-      ? `Tap to Confirm (${val})`
-      : `Feed Now`;
+    const feedBtnLabel = this._confirmFeedPending ? `Tap to Confirm (${val})` : `Feed Now`;
 
-    return `
-      <div class="section manual-feed">
+    const bodyHtml = `
+      <div class="manual-feed">
         <div class="manual-left">
           <div class="stepper">
-            <button class="step-btn" data-action="step-manual" data-delta="-1" ${
+            <button type="button" class="step-btn" data-action="step-manual" data-delta="-1" ${
               val <= min ? "disabled" : ""
             } aria-label="Decrease portions">−</button>
             <div class="step-val">
               <span class="step-num">${val}</span>
               <span class="step-unit">${val === 1 ? "portion" : "portions"}${escapeHtml(gramsNote)}</span>
             </div>
-            <button class="step-btn" data-action="step-manual" data-delta="1" ${
+            <button type="button" class="step-btn" data-action="step-manual" data-delta="1" ${
               val >= max ? "disabled" : ""
             } aria-label="Increase portions">+</button>
           </div>
           ${lastFed !== "—" ? `<div class="micro-note">Last button press ${escapeHtml(lastFed)}</div>` : ""}
         </div>
-        <button class="primary-btn ${this._confirmFeedPending ? "btn-warn" : ""}" data-action="feed-now">
+        <button type="button" class="primary-btn ${this._confirmFeedPending ? "btn-warn" : ""}" data-action="feed-now">
           <ha-icon icon="mdi:food-drumstick"></ha-icon>
           <span>${escapeHtml(feedBtnLabel)}</span>
         </button>
       </div>
     `;
+
+    return this._renderSectionWrapper(sec, {
+      title: "Quick Manual Feed",
+      summary: `${val} ${val === 1 ? "portion" : "portions"}`,
+      showTitleWhenFixed: false,
+      bodyHtml,
+    });
   }
 
-  _renderSchedules(entities, schedules) {
-    if (!this._config.show_schedules || !schedules.length) return "";
+  _renderSchedules(sec, entities, schedules) {
+    if (!schedules.length) return "";
     const gpp = this._getGramsMultiplier(entities);
     const use24h = Boolean(this._config.use_24h_time);
 
@@ -589,6 +799,7 @@ class HGSmartFeederCard extends HTMLElement {
       const nextMins = enabled ? minutesUntilNextOccurrence(timeRaw, days) : null;
       return {
         ...s,
+        enabledEid: s.enabled,
         enabled,
         timeRaw,
         portions,
@@ -598,7 +809,6 @@ class HGSmartFeederCard extends HTMLElement {
       };
     });
 
-    // Sort chronologically (enabled first, or keep slot order when equal)
     const sorted = [...enriched].sort((a, b) => {
       if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
       return a.timeRaw.localeCompare(b.timeRaw) || a.slot - b.slot;
@@ -613,6 +823,7 @@ class HGSmartFeederCard extends HTMLElement {
       }
     }
 
+    const activeCount = enriched.filter((x) => x.enabled).length;
     const visible = sorted.filter(
       (item) =>
         this._config.show_disabled_schedules ||
@@ -685,7 +896,7 @@ class HGSmartFeederCard extends HTMLElement {
                 </div>
               </button>
               <label class="switch" title="Enable/Disable schedule ${item.slot}">
-                <input type="checkbox" data-action="toggle-schedule" data-entity="${escapeHtml(item.enabled ? item.enabled : "")}" data-switch="${escapeHtml(s_eid(item))}" ${item.enabled ? "checked" : ""} />
+                <input type="checkbox" data-action="toggle-schedule" data-switch="${escapeHtml(item.enabledEid || "")}" ${item.enabled ? "checked" : ""} />
                 <span class="slider"></span>
               </label>
             </div>
@@ -697,37 +908,29 @@ class HGSmartFeederCard extends HTMLElement {
 
     const emptyNotice =
       !visible.length
-        ? `<div class="empty-msg">No active meal schedules. Click <strong>+ Add Schedule</strong> to configure one.</div>`
+        ? `<div class="empty-msg">No active meal schedules. Click <strong>+ Add</strong> to configure one.</div>`
         : "";
 
-    return `
-      <div class="section">
-        <div class="sec-head">
-          <span class="sec-title">Feeding Schedule</span>
-          <div class="sec-actions">
-            ${
-              hiddenDisabled.length
-                ? `<span class="micro-note">${hiddenDisabled.length} inactive</span>`
-                : ""
-            }
-            ${
-              nextAddSlot !== null
-                ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${nextAddSlot}">+ Add</button>`
-                : ""
-            }
-          </div>
-        </div>
-        <div class="sched-list">${rowsHtml}${emptyNotice}</div>
-      </div>
-    `;
+    const actionsHtml = [
+      hiddenDisabled.length ? `<span class="micro-note">${hiddenDisabled.length} off</span>` : "",
+      nextAddSlot !== null
+        ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${nextAddSlot}">+ Add</button>`
+        : "",
+    ].join("");
 
-    function s_eid(item) {
-      return schedules.find((x) => x.slot === item.slot)?.enabled || "";
-    }
+    const summary = nextSlot !== null
+      ? `${activeCount} active · ${formatCountdown(bestMins)}`
+      : `${activeCount} active`;
+
+    return this._renderSectionWrapper(sec, {
+      title: "Feeding Schedule",
+      summary,
+      actionsHtml,
+      bodyHtml: `<div class="sched-list">${rowsHtml}${emptyNotice}</div>`,
+    });
   }
 
-  _renderLidControls(entities) {
-    if (!this._config.show_lid_controls) return "";
+  _renderLidControls(sec, entities) {
     if (!entities.open_lid && !entities.lid_mode) return "";
 
     const modeSt = this._stateObj(entities.lid_mode);
@@ -795,19 +998,19 @@ class HGSmartFeederCard extends HTMLElement {
       `);
     }
 
-    return `
-      <div class="section">
-        <div class="sec-head">
-          <span class="sec-title">RFID Lid Controls</span>
-        </div>
-        ${buttons.length ? `<div class="lid-buttons">${buttons.join("")}</div>` : ""}
-        ${controls.length ? `<div class="ctrl-grid">${controls.join("")}</div>` : ""}
-      </div>
+    const bodyHtml = `
+      ${buttons.length ? `<div class="lid-buttons">${buttons.join("")}</div>` : ""}
+      ${controls.length ? `<div class="ctrl-grid">${controls.join("")}</div>` : ""}
     `;
+
+    return this._renderSectionWrapper(sec, {
+      title: "RFID Lid Controls",
+      summary: modeSt?.state || "",
+      bodyHtml,
+    });
   }
 
-  _renderEatingStats(entities) {
-    if (!this._config.show_eating_stats) return "";
+  _renderEatingStats(sec, entities) {
     const tiles = [];
 
     const countSt = this._stateObj(entities.eating_count);
@@ -850,14 +1053,15 @@ class HGSmartFeederCard extends HTMLElement {
     }
 
     if (!tiles.length) return "";
-    return `
-      <div class="section">
-        <div class="sec-head">
-          <span class="sec-title">Eating & Feed Stats</span>
-        </div>
-        <div class="stats-grid">${tiles.join("")}</div>
-      </div>
-    `;
+    const summaryParts = [];
+    if (countSt && countSt.state !== "unavailable") summaryParts.push(`${countSt.state} meals`);
+    if (durSt && durSt.state !== "unavailable") summaryParts.push(formatDurationSeconds(durSt.state));
+
+    return this._renderSectionWrapper(sec, {
+      title: "Eating & Feed Stats",
+      summary: summaryParts.join(" · "),
+      bodyHtml: `<div class="stats-grid">${tiles.join("")}</div>`,
+    });
   }
 
   _statTile(entityId, label, value) {
@@ -869,8 +1073,7 @@ class HGSmartFeederCard extends HTMLElement {
     `;
   }
 
-  _renderSettings(entities) {
-    if (!this._config.show_settings) return "";
+  _renderSettings(sec, entities) {
     const mealCallEid = entities.meal_call || entities.meal_call_sound;
     const hasAny =
       mealCallEid ||
@@ -881,9 +1084,11 @@ class HGSmartFeederCard extends HTMLElement {
     if (!hasAny) return "";
 
     const bodyParts = [];
+    const summaryParts = [];
     if (mealCallEid) {
       const st = this._stateObj(mealCallEid);
       if (st) {
+        summaryParts.push(st.state);
         const opts = st.attributes?.options || [];
         bodyParts.push(`
           <label class="ctrl-field">
@@ -904,6 +1109,7 @@ class HGSmartFeederCard extends HTMLElement {
     if (entities.grams_per_portion) {
       const st = this._stateObj(entities.grams_per_portion);
       if (st) {
+        summaryParts.push(`${st.state}g/portion`);
         bodyParts.push(`
           <label class="ctrl-field">
             <span class="ctrl-label">Grams / Portion</span>
@@ -950,26 +1156,22 @@ class HGSmartFeederCard extends HTMLElement {
       `);
     }
 
-    return `
-      <div class="section">
-        <button type="button" class="drawer-toggle" data-action="toggle-settings">
-          <span class="sec-title">Device Settings</span>
-          <ha-icon icon="${this._settingsOpen ? "mdi:chevron-up" : "mdi:chevron-down"}"></ha-icon>
-        </button>
-        ${
-          this._settingsOpen
-            ? `<div class="drawer-body">
-                ${bodyParts.length ? `<div class="ctrl-grid">${bodyParts.join("")}</div>` : ""}
-                ${rowControls.join("")}
-              </div>`
-            : ""
-        }
+    const bodyHtml = `
+      <div class="drawer-body">
+        ${bodyParts.length ? `<div class="ctrl-grid">${bodyParts.join("")}</div>` : ""}
+        ${rowControls.join("")}
       </div>
     `;
+
+    return this._renderSectionWrapper(sec, {
+      title: "Device Settings",
+      summary: summaryParts.join(" · "),
+      bodyHtml,
+    });
   }
 
-  _renderActivityLog(entities) {
-    if (!this._config.show_activity_log || !entities.today_events) return "";
+  _renderActivityLog(sec, entities) {
+    if (!entities.today_events) return "";
     const evSt = this._stateObj(entities.today_events);
     if (!evSt) return "";
     const rawEvents = Array.isArray(evSt.attributes?.events) ? evSt.attributes.events : [];
@@ -1003,20 +1205,16 @@ class HGSmartFeederCard extends HTMLElement {
       `;
     });
 
-    return `
-      <div class="section">
-        <div class="sec-head">
-          <button type="button" class="link-btn sec-title" data-more-info="${escapeHtml(entities.today_events)}">
-            Today's Activity (${rawEvents.length})
-          </button>
-        </div>
-        ${
-          rows.length
-            ? `<div class="ev-list">${rows.join("")}</div>`
-            : `<div class="empty-msg">No events recorded yet today.</div>`
-        }
-      </div>
-    `;
+    const bodyHtml = rows.length
+      ? `<div class="ev-list">${rows.join("")}</div>`
+      : `<div class="empty-msg">No events recorded yet today.</div>`;
+
+    return this._renderSectionWrapper(sec, {
+      title: `Today's Activity (${rawEvents.length})`,
+      titleEntityId: entities.today_events,
+      summary: `${rawEvents.length} events`,
+      bodyHtml,
+    });
   }
 
   _bindEvents(resolved) {
@@ -1025,8 +1223,17 @@ class HGSmartFeederCard extends HTMLElement {
 
     root.querySelectorAll("[data-more-info]").forEach((el) => {
       el.addEventListener("click", () => {
-        const eid = el.getAttribute("data-more-info");
-        this._openMoreInfo(eid);
+        this._openMoreInfo(el.getAttribute("data-more-info"));
+      });
+    });
+
+    root.querySelectorAll('[data-action="toggle-section"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const secId = btn.getAttribute("data-section");
+        const sec = (this._sections || []).find((s) => s.id === secId);
+        if (!sec) return;
+        this._sectionOpen.set(secId, !this._isSectionOpen(sec));
+        this._render(resolved);
       });
     });
 
@@ -1067,32 +1274,36 @@ class HGSmartFeederCard extends HTMLElement {
 
     root.querySelectorAll('[data-action="press-button"]').forEach((btn) => {
       btn.addEventListener("click", () => {
-        const eid = btn.getAttribute("data-entity");
-        this._callService("button", "press", { entity_id: eid });
+        this._callService("button", "press", { entity_id: btn.getAttribute("data-entity") });
       });
     });
 
     root.querySelectorAll('[data-action="select-option"]').forEach((sel) => {
       sel.addEventListener("change", () => {
-        const eid = sel.getAttribute("data-entity");
-        this._callService("select", "select_option", { entity_id: eid, option: sel.value });
+        this._callService("select", "select_option", {
+          entity_id: sel.getAttribute("data-entity"),
+          option: sel.value,
+        });
       });
     });
 
     root.querySelectorAll('[data-action="set-number"]').forEach((inp) => {
       inp.addEventListener("change", () => {
-        const eid = inp.getAttribute("data-entity");
         const val = Number(inp.value);
         if (!Number.isNaN(val)) {
-          this._callService("number", "set_value", { entity_id: eid, value: val });
+          this._callService("number", "set_value", {
+            entity_id: inp.getAttribute("data-entity"),
+            value: val,
+          });
         }
       });
     });
 
     root.querySelectorAll('[data-action="toggle-switch"]').forEach((chk) => {
       chk.addEventListener("change", () => {
-        const eid = chk.getAttribute("data-entity");
-        this._callService("switch", chk.checked ? "turn_on" : "turn_off", { entity_id: eid });
+        this._callService("switch", chk.checked ? "turn_on" : "turn_off", {
+          entity_id: chk.getAttribute("data-entity"),
+        });
       });
     });
 
@@ -1123,6 +1334,7 @@ class HGSmartFeederCard extends HTMLElement {
       addBtn.addEventListener("click", async () => {
         const slot = Number(addBtn.getAttribute("data-slot"));
         const s = resolved.schedules.find((x) => x.slot === slot);
+        this._sectionOpen.set("schedules", true);
         if (s?.enabled) {
           await this._callService("switch", "turn_on", { entity_id: s.enabled });
         }
@@ -1170,16 +1382,7 @@ class HGSmartFeederCard extends HTMLElement {
     const saveBtn = root.querySelector('[data-action="save-edit"]');
     if (saveBtn) {
       saveBtn.addEventListener("click", async () => {
-        const slot = Number(saveBtn.getAttribute("data-slot"));
-        await this._saveEditSlot(resolved, slot);
-      });
-    }
-
-    const settingsBtn = root.querySelector('[data-action="toggle-settings"]');
-    if (settingsBtn) {
-      settingsBtn.addEventListener("click", () => {
-        this._settingsOpen = !this._settingsOpen;
-        this._render(resolved);
+        await this._saveEditSlot(resolved, Number(saveBtn.getAttribute("data-slot")));
       });
     }
 
@@ -1255,6 +1458,30 @@ class HGSmartFeederCard extends HTMLElement {
     }
   }
 
+  _renderSectionById(sec, resolved) {
+    const { entities, schedules } = resolved;
+    switch (sec.id) {
+      case "status_chips":
+        return this._renderStatusChips(sec, entities);
+      case "daily_progress":
+        return this._renderDailyProgress(sec, entities, schedules);
+      case "manual_feed":
+        return this._renderManualFeed(sec, entities);
+      case "schedules":
+        return this._renderSchedules(sec, entities, schedules);
+      case "lid_controls":
+        return this._renderLidControls(sec, entities);
+      case "eating_stats":
+        return this._renderEatingStats(sec, entities);
+      case "settings":
+        return this._renderSettings(sec, entities);
+      case "activity_log":
+        return this._renderActivityLog(sec, entities);
+      default:
+        return "";
+    }
+  }
+
   _render(preResolved = null) {
     if (!this.shadowRoot) return;
     const resolved = preResolved || this._resolveDeviceAndEntities();
@@ -1275,20 +1502,18 @@ class HGSmartFeederCard extends HTMLElement {
       return;
     }
 
-    const { device, entities, schedules } = resolved;
+    const sections = this._sections || normalizeSections(this._config);
+    const bodyHtml = sections
+      .filter((sec) => sec.enabled)
+      .map((sec) => this._renderSectionById(sec, resolved))
+      .join("");
+
     this.shadowRoot.innerHTML = `
       <style>${CARD_STYLES}</style>
       <ha-card>
         <div class="card-pad">
-          ${this._renderHeader(device, entities)}
-          ${this._renderStatusChips(entities)}
-          ${this._renderDailyProgress(entities, schedules)}
-          ${this._renderManualFeed(entities)}
-          ${this._renderSchedules(entities, schedules)}
-          ${this._renderLidControls(entities)}
-          ${this._renderEatingStats(entities)}
-          ${this._renderSettings(entities)}
-          ${this._renderActivityLog(entities)}
+          ${this._renderHeader(resolved.device, resolved.entities)}
+          ${bodyHtml}
         </div>
       </ha-card>
     `;
@@ -1385,6 +1610,63 @@ const CARD_STYLES = `
   }
   .dot-ok { background: var(--success-color, #4caf50); }
   .dot-off { background: var(--error-color, #f44336); }
+  .section {
+    border-top: 1px solid var(--divider-color, rgba(128,128,128,0.18));
+    padding-top: 12px;
+  }
+  .section:first-child {
+    border-top: none;
+    padding-top: 0;
+  }
+  .sec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .sec-head-collapsed {
+    margin-bottom: 0;
+  }
+  .accordion-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+  .accordion-btn .chev {
+    margin-left: auto;
+    color: var(--secondary-text-color);
+    --mdc-icon-size: 20px;
+  }
+  .summary-pill {
+    font-size: 0.72rem;
+    color: var(--secondary-text-color);
+    background: var(--secondary-background-color, rgba(128,128,128,0.12));
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sec-title {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--primary-text-color);
+  }
+  .sec-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
   .chips {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
@@ -1407,10 +1689,6 @@ const CARD_STYLES = `
   .chip-val { font-weight: 600; font-variant-numeric: tabular-nums; }
   .chip-danger { border-color: var(--error-color, #f44336); color: var(--error-color, #f44336); }
   .chip-warn { border-color: var(--warning-color, #ff9800); }
-  .section {
-    border-top: 1px solid var(--divider-color, rgba(128,128,128,0.18));
-    padding-top: 12px;
-  }
   .progress-box {
     display: flex;
     flex-direction: column;
@@ -1506,22 +1784,6 @@ const CARD_STYLES = `
     color: #fff;
   }
   .compact-btn { padding: 6px 14px; font-size: 0.82rem; }
-  .sec-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 8px;
-  }
-  .sec-title {
-    font-size: 0.88rem;
-    font-weight: 600;
-    color: var(--primary-text-color);
-  }
-  .sec-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
   .chip-btn, .ghost-btn, .outline-btn {
     display: inline-flex;
     align-items: center;
@@ -1761,20 +2023,7 @@ const CARD_STYLES = `
   }
   .stat-label { font-size: 0.72rem; color: var(--secondary-text-color); }
   .stat-val { font-size: 0.92rem; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .drawer-toggle {
-    width: 100%;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    background: none;
-    border: none;
-    padding: 0;
-    color: inherit;
-    cursor: pointer;
-    --mdc-icon-size: 20px;
-  }
   .drawer-body {
-    margin-top: 10px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1822,27 +2071,27 @@ const CARD_STYLES = `
   }
 `;
 
-const EDITOR_SCHEMA = [
+const DEVICE_SCHEMA = [
   {
     name: "device_id",
     selector: { device: { integration: "hgsmart" } },
   },
-  { name: "title", selector: { text: {} } },
   {
     type: "grid",
     schema: [
+      { name: "title", selector: { text: {} } },
       { name: "show_header", selector: { boolean: {} } },
-      { name: "show_status_chips", selector: { boolean: {} } },
-      { name: "show_daily_progress", selector: { boolean: {} } },
+    ],
+  },
+];
+
+const OPTIONS_SCHEMA = [
+  {
+    type: "grid",
+    schema: [
       { name: "show_grams", selector: { boolean: {} } },
-      { name: "show_manual_feed", selector: { boolean: {} } },
       { name: "confirm_manual_feed", selector: { boolean: {} } },
-      { name: "show_schedules", selector: { boolean: {} } },
       { name: "show_disabled_schedules", selector: { boolean: {} } },
-      { name: "show_lid_controls", selector: { boolean: {} } },
-      { name: "show_eating_stats", selector: { boolean: {} } },
-      { name: "show_settings", selector: { boolean: {} } },
-      { name: "show_activity_log", selector: { boolean: {} } },
       { name: "use_24h_time", selector: { boolean: {} } },
     ],
   },
@@ -1855,65 +2104,366 @@ const EDITOR_SCHEMA = [
 const EDITOR_LABELS = {
   device_id: "HGSmart Feeder Device",
   title: "Custom Title (optional)",
-  show_header: "Show Header & Online Pill",
-  show_status_chips: "Show Status Chips (Battery, Hopper, Desiccant)",
-  show_daily_progress: "Show Daily Intake Progress Bar",
+  show_header: "Show Card Header & Status Pills",
   show_grams: "Show Weight Estimates (grams)",
-  show_manual_feed: "Show Quick Manual Feed Controls",
   confirm_manual_feed: "Require Two-Tap Feed Confirmation",
-  show_schedules: "Show Feeding Schedules",
   show_disabled_schedules: "Show Inactive Schedule Slots",
-  show_lid_controls: "Show SF35 Lid Controls",
-  show_eating_stats: "Show Eating & Feed Statistics",
-  show_settings: "Show Collapsible Device Settings",
-  show_activity_log: "Show Today's Activity Log",
   use_24h_time: "Use 24-Hour Time Format",
   activity_log_limit: "Activity Log Max Rows",
 };
 
+const EDITOR_STYLES = `
+  .editor-root {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .ed-panel {
+    border: 1px solid var(--divider-color, rgba(128,128,128,0.25));
+    border-radius: 12px;
+    padding: 12px;
+    background: var(--secondary-background-color, rgba(128,128,128,0.04));
+  }
+  .ed-panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+  .ed-title {
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--primary-text-color);
+  }
+  .ed-hint {
+    font-size: 0.76rem;
+    color: var(--secondary-text-color);
+    margin: -4px 0 10px;
+  }
+  .ed-reset {
+    border: 1px solid var(--divider-color, rgba(128,128,128,0.3));
+    background: var(--card-background-color, transparent);
+    color: var(--secondary-text-color);
+    border-radius: 8px;
+    padding: 4px 9px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sec-editor-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sec-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--divider-color, rgba(128,128,128,0.22));
+    background: var(--card-background-color, #fff);
+    transition: opacity 0.15s, border-color 0.15s;
+  }
+  .sec-row.sec-disabled {
+    opacity: 0.58;
+  }
+  .sec-row.drag-over {
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 25%, transparent);
+  }
+  .sec-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .drag-handle {
+    cursor: grab;
+    color: var(--secondary-text-color);
+    padding: 2px 4px;
+    font-weight: 700;
+    letter-spacing: -1px;
+    user-select: none;
+  }
+  .sec-info {
+    flex: 1;
+    min-width: 0;
+  }
+  .sec-name {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--primary-text-color);
+  }
+  .sec-desc {
+    font-size: 0.73rem;
+    color: var(--secondary-text-color);
+  }
+  .move-btns {
+    display: inline-flex;
+    gap: 4px;
+  }
+  .move-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid var(--divider-color, rgba(128,128,128,0.28));
+    background: var(--secondary-background-color, rgba(128,128,128,0.08));
+    color: var(--primary-text-color);
+    cursor: pointer;
+    font-size: 0.8rem;
+  }
+  .move-btn:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+  .sec-toggles {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding-left: 22px;
+  }
+  .chk-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.76rem;
+    color: var(--primary-text-color);
+    cursor: pointer;
+  }
+  .chk-pill.chk-disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  details.ed-panel > summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  details.ed-panel[open] > summary {
+    margin-bottom: 10px;
+  }
+`;
+
 class HGSmartFeederCardEditor extends HTMLElement {
   constructor() {
     super();
-    this._config = { ...DEFAULT_CONFIG };
+    this.attachShadow({ mode: "open" });
+    this._config = { ...DEFAULT_CONFIG, sections: cloneDefaultSections() };
     this._hass = null;
-    this._form = null;
+    this._deviceForm = null;
+    this._optionsForm = null;
+    this._dragIndex = null;
   }
 
   setConfig(config) {
-    this._config = { ...DEFAULT_CONFIG, ...config };
-    if (this._form) {
-      this._form.data = this._config;
-    }
+    this._config = {
+      ...DEFAULT_CONFIG,
+      ...config,
+      sections: normalizeSections(config),
+    };
+    this._syncForms();
+    this._renderSectionsList();
   }
 
   set hass(hass) {
     this._hass = hass;
-    if (this._form) {
-      this._form.hass = hass;
-    }
-    this._ensureForm();
+    this._ensureMounted();
+    this._syncForms();
   }
 
-  _ensureForm() {
-    if (this._form || !this._hass) return;
-    const form = document.createElement("ha-form");
-    form.hass = this._hass;
-    form.data = this._config;
-    form.schema = EDITOR_SCHEMA;
-    form.computeLabel = (schema) => EDITOR_LABELS[schema.name] || schema.name;
-    form.addEventListener("value-changed", (ev) => {
-      const next = { ...this._config, ...(ev.detail?.value || {}) };
-      this._config = next;
-      this.dispatchEvent(
-        new CustomEvent("config-changed", {
-          bubbles: true,
-          composed: true,
-          detail: { config: next },
-        })
-      );
+  _syncForms() {
+    if (this._deviceForm) {
+      this._deviceForm.hass = this._hass;
+      this._deviceForm.data = this._config;
+    }
+    if (this._optionsForm) {
+      this._optionsForm.hass = this._hass;
+      this._optionsForm.data = this._config;
+    }
+  }
+
+  _emitConfig(nextRaw) {
+    const cleaned = { ...nextRaw };
+    for (const legacyKey of LEGACY_SECTION_KEYS) {
+      delete cleaned[legacyKey];
+    }
+    this._config = {
+      ...DEFAULT_CONFIG,
+      ...cleaned,
+      sections: normalizeSections(cleaned),
+    };
+    this.dispatchEvent(
+      new CustomEvent("config-changed", {
+        bubbles: true,
+        composed: true,
+        detail: { config: cleaned },
+      })
+    );
+  }
+
+  _ensureMounted() {
+    if (this._deviceForm || !this.shadowRoot || !this._hass) return;
+
+    this.shadowRoot.innerHTML = `
+      <style>${EDITOR_STYLES}</style>
+      <div class="editor-root">
+        <div class="ed-panel">
+          <div class="ed-panel-head">
+            <span class="ed-title">1. Device & Header</span>
+          </div>
+          <div id="device-form-slot"></div>
+        </div>
+
+        <div class="ed-panel">
+          <div class="ed-panel-head">
+            <span class="ed-title">2. Section Order & Expandability</span>
+            <button type="button" class="ed-reset" id="reset-sections">Reset Default</button>
+          </div>
+          <p class="ed-hint">Drag rows or use arrows to reorder. Toggle visibility, accordion mode, and initial collapsed state.</p>
+          <div class="sec-editor-list" id="sections-list"></div>
+        </div>
+
+        <details class="ed-panel" open>
+          <summary><span class="ed-title">3. Display & Behavior Options</span></summary>
+          <div id="options-form-slot"></div>
+        </details>
+      </div>
+    `;
+
+    const deviceForm = document.createElement("ha-form");
+    deviceForm.schema = DEVICE_SCHEMA;
+    deviceForm.computeLabel = (schema) => EDITOR_LABELS[schema.name] || schema.name;
+    deviceForm.addEventListener("value-changed", (ev) => {
+      this._emitConfig({ ...this._config, ...(ev.detail?.value || {}) });
     });
-    this._form = form;
-    this.replaceChildren(form);
+    this._deviceForm = deviceForm;
+    this.shadowRoot.getElementById("device-form-slot").replaceChildren(deviceForm);
+
+    const optionsForm = document.createElement("ha-form");
+    optionsForm.schema = OPTIONS_SCHEMA;
+    optionsForm.computeLabel = (schema) => EDITOR_LABELS[schema.name] || schema.name;
+    optionsForm.addEventListener("value-changed", (ev) => {
+      this._emitConfig({ ...this._config, ...(ev.detail?.value || {}) });
+    });
+    this._optionsForm = optionsForm;
+    this.shadowRoot.getElementById("options-form-slot").replaceChildren(optionsForm);
+
+    this.shadowRoot.getElementById("reset-sections").addEventListener("click", () => {
+      this._emitConfig({ ...this._config, sections: cloneDefaultSections() });
+      this._renderSectionsList();
+    });
+
+    this._renderSectionsList();
+  }
+
+  _updateSections(mutator) {
+    const next = normalizeSections(this._config).map((s) => ({ ...s }));
+    mutator(next);
+    this._emitConfig({ ...this._config, sections: next });
+    this._renderSectionsList();
+  }
+
+  _renderSectionsList() {
+    const container = this.shadowRoot?.getElementById("sections-list");
+    if (!container) return;
+    const sections = normalizeSections(this._config);
+
+    container.innerHTML = sections
+      .map((sec, idx) => {
+        const meta = SECTION_META[sec.id] || { label: sec.id, description: "" };
+        return `
+          <div class="sec-row ${sec.enabled ? "" : "sec-disabled"}" draggable="true" data-index="${idx}">
+            <div class="sec-top">
+              <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+              <div class="sec-info">
+                <div class="sec-name">${escapeHtml(meta.label)}</div>
+                <div class="sec-desc">${escapeHtml(meta.description)}</div>
+              </div>
+              <div class="move-btns">
+                <button type="button" class="move-btn" data-move="-1" data-index="${idx}" ${idx === 0 ? "disabled" : ""} title="Move Up">↑</button>
+                <button type="button" class="move-btn" data-move="1" data-index="${idx}" ${idx === sections.length - 1 ? "disabled" : ""} title="Move Down">↓</button>
+              </div>
+            </div>
+            <div class="sec-toggles">
+              <label class="chk-pill">
+                <input type="checkbox" data-field="enabled" data-index="${idx}" ${sec.enabled ? "checked" : ""} />
+                <span>Show</span>
+              </label>
+              <label class="chk-pill ${sec.enabled ? "" : "chk-disabled"}">
+                <input type="checkbox" data-field="collapsible" data-index="${idx}" ${sec.collapsible ? "checked" : ""} ${sec.enabled ? "" : "disabled"} />
+                <span>Expandable</span>
+              </label>
+              <label class="chk-pill ${sec.enabled && sec.collapsible ? "" : "chk-disabled"}">
+                <input type="checkbox" data-field="collapsed" data-index="${idx}" ${sec.collapsed ? "checked" : ""} ${sec.enabled && sec.collapsible ? "" : "disabled"} />
+                <span>Start Collapsed</span>
+              </label>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    container.querySelectorAll(".move-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-index"));
+        const delta = Number(btn.getAttribute("data-move"));
+        const target = idx + delta;
+        this._updateSections((arr) => {
+          if (target < 0 || target >= arr.length) return;
+          const [moved] = arr.splice(idx, 1);
+          arr.splice(target, 0, moved);
+        });
+      });
+    });
+
+    container.querySelectorAll('input[type="checkbox"]').forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const idx = Number(chk.getAttribute("data-index"));
+        const field = chk.getAttribute("data-field");
+        this._updateSections((arr) => {
+          arr[idx][field] = chk.checked;
+          if (field === "collapsible" && !chk.checked) {
+            arr[idx].collapsed = false;
+          }
+        });
+      });
+    });
+
+    container.querySelectorAll(".sec-row").forEach((row) => {
+      row.addEventListener("dragstart", (ev) => {
+        this._dragIndex = Number(row.getAttribute("data-index"));
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("text/plain", String(this._dragIndex));
+        }
+      });
+      row.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        row.classList.add("drag-over");
+      });
+      row.addEventListener("dragleave", () => {
+        row.classList.remove("drag-over");
+      });
+      row.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        row.classList.remove("drag-over");
+        const toIdx = Number(row.getAttribute("data-index"));
+        const fromIdx = this._dragIndex;
+        this._dragIndex = null;
+        if (fromIdx === null || fromIdx === toIdx) return;
+        this._updateSections((arr) => {
+          const [moved] = arr.splice(fromIdx, 1);
+          arr.splice(toIdx, 0, moved);
+        });
+      });
+      row.addEventListener("dragend", () => {
+        this._dragIndex = null;
+        container.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+      });
+    });
   }
 }
 
@@ -1931,6 +2481,6 @@ if (!window.customCards.some((card) => card.type === CARD_TYPE)) {
     name: "HGSmart Pet Feeder",
     preview: true,
     description:
-      "All-in-one card for HGSmart S25/S30/SF35 feeders with schedules, daily intake, manual feed, lid controls, and activity log.",
+      "Customizable card for HGSmart S25/S30/SF35 feeders with reorderable & collapsible sections, schedules, daily intake, manual feed, lid controls, and activity log.",
   });
 }

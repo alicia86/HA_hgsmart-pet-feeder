@@ -17,6 +17,8 @@ def test_card_asset_exists() -> None:
     source = CARD_PATH.read_text(encoding="utf-8")
     assert "hgsmart-feeder-card" in source
     assert "hgsmart-feeder-card-editor" in source
+    assert "DEFAULT_SECTIONS" in source
+    assert "normalizeSections" in source
 
 
 async def test_register_frontend_skips_when_http_missing(hass) -> None:
