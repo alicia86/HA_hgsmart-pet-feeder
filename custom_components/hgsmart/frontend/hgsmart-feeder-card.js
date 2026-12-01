@@ -36,14 +36,6 @@ const DEFAULT_SECTIONS = [
     collapsible: false,
     collapsed: false,
   },
-  {
-    id: "schedules",
-    label: "Inline Feeding Schedule (Optional)",
-    description: "Pin schedules directly on card (also available via Feeding Plan modal)",
-    enabled: false,
-    collapsible: true,
-    collapsed: false,
-  },
 ];
 
 const SECTION_META = Object.fromEntries(DEFAULT_SECTIONS.map((s) => [s.id, s]));
@@ -57,6 +49,7 @@ const LEGACY_REMOVED_IDS = new Set([
   "lid_controls",
   "settings",
   "manual_feed",
+  "schedules",
 ]);
 
 const LEGACY_SECTION_KEYS = [
@@ -1068,28 +1061,6 @@ class HGSmartFeederCard extends HTMLElement {
     };
   }
 
-  _renderSchedules(sec, entities, schedules) {
-    if (!schedules.length) return "";
-    const built = this._buildSchedulesListHtml(
-      entities,
-      schedules,
-      Boolean(this._config.show_disabled_schedules)
-    );
-    const actionsHtml = [
-      built.hiddenCount ? `<span class="micro-note">${built.hiddenCount} off</span>` : "",
-      built.nextAddSlot !== null
-        ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${built.nextAddSlot}">+ Add</button>`
-        : "",
-    ].join("");
-
-    return this._renderSectionWrapper(sec, {
-      title: "Feeding Schedule",
-      summary: built.summary,
-      actionsHtml,
-      bodyHtml: built.listHtml,
-    });
-  }
-
   _renderActivityLog(sec, entities) {
     if (!entities.today_events) return "";
     const evSt = this._stateObj(entities.today_events);
@@ -1730,8 +1701,6 @@ class HGSmartFeederCard extends HTMLElement {
         return this._renderMealProgress(sec, entities, schedules);
       case "eating_stats":
         return this._renderEatingStats(sec, entities);
-      case "schedules":
-        return this._renderSchedules(sec, entities, schedules);
       case "activity_log":
         return this._renderActivityLog(sec, entities);
       case "quick_actions":
