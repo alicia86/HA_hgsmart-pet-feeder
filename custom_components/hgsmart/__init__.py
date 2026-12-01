@@ -51,6 +51,7 @@ from .coordinator import (
     HGSmartDataUpdateCoordinator,
     HGSmartRuntimeData,
 )
+from .frontend import async_register_frontend
 from .helpers import (
     api_locale_from_hass,
     api_timezone_from_hass,
@@ -340,6 +341,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGSmartConfigEntry) -> b
         )
 
     _async_cleanup_retired_entities(hass, coordinator)
+
+    await async_register_frontend(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
