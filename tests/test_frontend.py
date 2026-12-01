@@ -23,6 +23,8 @@ def test_card_asset_exists() -> None:
         "resolveColor",
         "meal_progress",
         "quick_actions",
+        "showModal",
+        "_renderExtraFeedModal",
     ):
         assert symbol in source
 

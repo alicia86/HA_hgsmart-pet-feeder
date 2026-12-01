@@ -21,22 +21,6 @@ const DEFAULT_SECTIONS = [
     collapsed: false,
   },
   {
-    id: "manual_feed",
-    label: "Quick Manual Feed",
-    description: "Portion stepper & Feed Now button",
-    enabled: true,
-    collapsible: true,
-    collapsed: true,
-  },
-  {
-    id: "schedules",
-    label: "Feeding Schedule",
-    description: "Meal timers, weekday pills, inline editor & + Add",
-    enabled: true,
-    collapsible: true,
-    collapsed: true,
-  },
-  {
     id: "activity_log",
     label: "Activity Timeline",
     description: "Vertical dotted timeline of feedings and pet visits",
@@ -47,9 +31,17 @@ const DEFAULT_SECTIONS = [
   {
     id: "quick_actions",
     label: "Bottom Quick-Action Bar",
-    description: "Extra Feed, Feeding Plan & SF35 Lid quick buttons",
+    description: "Extra Feed modal, Feeding Plan modal & SF35 Lid button",
     enabled: true,
     collapsible: false,
+    collapsed: false,
+  },
+  {
+    id: "schedules",
+    label: "Inline Feeding Schedule (Optional)",
+    description: "Pin schedules directly on card (also available via Feeding Plan modal)",
+    enabled: false,
+    collapsible: true,
     collapsed: false,
   },
 ];
@@ -60,7 +52,12 @@ const LEGACY_SECTION_MAP = {
   daily_progress: "meal_progress",
 };
 
-const LEGACY_REMOVED_IDS = new Set(["status_chips", "lid_controls", "settings"]);
+const LEGACY_REMOVED_IDS = new Set([
+  "status_chips",
+  "lid_controls",
+  "settings",
+  "manual_feed",
+]);
 
 const LEGACY_SECTION_KEYS = [
   "show_status_chips",
@@ -264,9 +261,11 @@ class HGSmartFeederCard extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._config = { ...DEFAULT_CONFIG, sections: cloneDefaultSections() };
     this._hass = null;
+    this._activeModal = null; // null | "feed" | "schedule" | "settings"
+    this._feedModalPortions = 1;
+    this._modalShowInactive = false;
     this._editingSlot = null;
     this._draft = null;
-    this._settingsOpen = false;
     this._sectionOpen = new Map();
     this._confirmFeedPending = false;
     this._confirmFeedTimer = null;
@@ -298,6 +297,7 @@ class HGSmartFeederCard extends HTMLElement {
     ) {
       this._config.activity_log_limit = DEFAULT_CONFIG.activity_log_limit;
     }
+    this._modalShowInactive = Boolean(this._config.show_disabled_schedules);
     this._sections = normalizeSections(this._config);
     this._sectionOpen.clear();
     for (const sec of this._sections) {
@@ -328,7 +328,6 @@ class HGSmartFeederCard extends HTMLElement {
   }
 
   getCardSize() {
-    if (this._settingsOpen) return 5;
     const sections = this._sections || normalizeSections(this._config);
     let size = this._config.show_header ? 1 : 0;
     for (const sec of sections) {
@@ -442,7 +441,9 @@ class HGSmartFeederCard extends HTMLElement {
       resolved.deviceId,
       JSON.stringify(this._config),
       openSig,
-      String(this._settingsOpen),
+      String(this._activeModal),
+      String(this._feedModalPortions),
+      String(this._modalShowInactive),
       String(this._editingSlot),
       JSON.stringify(this._draft),
       String(this._confirmFeedPending),
@@ -561,8 +562,35 @@ class HGSmartFeederCard extends HTMLElement {
     );
   }
 
+  _openModal(type, resolved) {
+    this._activeModal = type;
+    if (type === "feed") {
+      const st = this._stateObj(resolved?.entities?.manual_feed_portions);
+      const min = Number(st?.attributes?.min ?? 1);
+      const max = Number(st?.attributes?.max ?? 9);
+      const cur = Math.round(Number(st?.state) || 1);
+      this._feedModalPortions = Math.max(min, Math.min(max, cur));
+      clearTimeout(this._confirmFeedTimer);
+      this._confirmFeedPending = false;
+    } else if (type === "schedule") {
+      this._modalShowInactive = Boolean(this._config.show_disabled_schedules);
+    }
+    this._render(resolved);
+  }
+
+  _closeModal(resolved = null) {
+    this._activeModal = null;
+    this._editingSlot = null;
+    this._draft = null;
+    clearTimeout(this._confirmFeedTimer);
+    this._confirmFeedPending = false;
+    clearTimeout(this._confirmDesiccantTimer);
+    this._confirmDesiccantPending = false;
+    this._render(resolved);
+  }
+
   _renderHeader(device, entities) {
-    if (!this._config.show_header && !this._settingsOpen) return "";
+    if (!this._config.show_header) return "";
     const title =
       this._config.title ||
       device?.name_by_user ||
@@ -635,10 +663,8 @@ class HGSmartFeederCard extends HTMLElement {
     }
 
     const gearBtn = this._hasAnySettings(entities)
-      ? `<button type="button" class="icon-btn ${this._settingsOpen ? "icon-btn-active" : ""}" data-action="toggle-settings-page" title="${
-          this._settingsOpen ? "Back to Dashboard" : "Device Settings"
-        }">
-          <ha-icon icon="${this._settingsOpen ? "mdi:close" : "mdi:cog"}"></ha-icon>
+      ? `<button type="button" class="icon-btn ${this._activeModal === "settings" ? "icon-btn-active" : ""}" data-action="open-modal" data-modal="settings" title="Device Settings">
+          <ha-icon icon="mdi:cog"></ha-icon>
         </button>`
       : "";
 
@@ -656,169 +682,6 @@ class HGSmartFeederCard extends HTMLElement {
           </div>
         </div>
         ${gearBtn}
-      </div>
-    `;
-  }
-
-  _renderSettingsPage(entities) {
-    const groups = [];
-
-    // Lid Settings (SF35)
-    const lidControls = [];
-    const modeSt = this._stateObj(entities.lid_mode);
-    const speedSt = this._stateObj(entities.lid_close_speed);
-    const delaySt = this._stateObj(entities.lid_close_delay);
-    const isAlwaysOpen = modeSt?.state === "Always Open";
-
-    if (modeSt) {
-      const opts = modeSt.attributes?.options || [];
-      lidControls.push(`
-        <label class="ctrl-field">
-          <span class="ctrl-label">Lid Mode</span>
-          <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(entities.lid_mode)}">
-            ${opts
-              .map(
-                (o) =>
-                  `<option value="${escapeHtml(o)}" ${o === modeSt.state ? "selected" : ""}>${escapeHtml(o)}</option>`
-              )
-              .join("")}
-          </select>
-        </label>
-      `);
-    }
-    if (speedSt && !isAlwaysOpen) {
-      const opts = speedSt.attributes?.options || [];
-      lidControls.push(`
-        <label class="ctrl-field">
-          <span class="ctrl-label">Lid Close Speed</span>
-          <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(entities.lid_close_speed)}">
-            ${opts
-              .map(
-                (o) =>
-                  `<option value="${escapeHtml(o)}" ${o === speedSt.state ? "selected" : ""}>${escapeHtml(o)}</option>`
-              )
-              .join("")}
-          </select>
-        </label>
-      `);
-    }
-    if (delaySt && !isAlwaysOpen) {
-      lidControls.push(`
-        <label class="ctrl-field">
-          <span class="ctrl-label">Lid Close Delay (s)</span>
-          <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.lid_close_delay)}" min="${delaySt.attributes?.min ?? 1}" max="${delaySt.attributes?.max ?? 15}" step="1" value="${escapeHtml(delaySt.state)}" />
-        </label>
-      `);
-    }
-    if (lidControls.length) {
-      groups.push(`
-        <div class="settings-group">
-          <div class="settings-group-title">RFID Lid Configuration</div>
-          <div class="ctrl-grid">${lidControls.join("")}</div>
-        </div>
-      `);
-    }
-
-    // Audio & Portion Calibration
-    const feedConfigControls = [];
-    const mealCallEid = entities.meal_call || entities.meal_call_sound;
-    if (mealCallEid) {
-      const st = this._stateObj(mealCallEid);
-      if (st) {
-        const opts = st.attributes?.options || [];
-        feedConfigControls.push(`
-          <label class="ctrl-field">
-            <span class="ctrl-label">Meal Call</span>
-            <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(mealCallEid)}">
-              ${opts
-                .map(
-                  (o) =>
-                    `<option value="${escapeHtml(o)}" ${o === st.state ? "selected" : ""}>${escapeHtml(o)}</option>`
-                )
-                .join("")}
-            </select>
-          </label>
-        `);
-      }
-    }
-    if (entities.grams_per_portion) {
-      const st = this._stateObj(entities.grams_per_portion);
-      if (st) {
-        feedConfigControls.push(`
-          <label class="ctrl-field">
-            <span class="ctrl-label">Grams per Portion (g)</span>
-            <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.grams_per_portion)}" min="${st.attributes?.min ?? 0.1}" max="${st.attributes?.max ?? 100}" step="${st.attributes?.step ?? 0.1}" value="${escapeHtml(st.state)}" />
-          </label>
-        `);
-      }
-    }
-    if (entities.set_food_remaining) {
-      const st = this._stateObj(entities.set_food_remaining);
-      if (st && st.state !== "unavailable") {
-        feedConfigControls.push(`
-          <label class="ctrl-field">
-            <span class="ctrl-label">Food Remaining (%)</span>
-            <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.set_food_remaining)}" min="0" max="100" step="1" value="${escapeHtml(st.state)}" />
-          </label>
-        `);
-      }
-    }
-    if (feedConfigControls.length) {
-      groups.push(`
-        <div class="settings-group">
-          <div class="settings-group-title">Audio & Feeding Calibration</div>
-          <div class="ctrl-grid">${feedConfigControls.join("")}</div>
-        </div>
-      `);
-    }
-
-    // Hardware & Maintenance
-    const hwRows = [];
-    if (entities.button_lockout) {
-      const st = this._stateObj(entities.button_lockout);
-      if (st && st.state !== "unavailable") {
-        hwRows.push(`
-          <div class="toggle-row">
-            <span>Physical Button Lockout</span>
-            <label class="switch">
-              <input type="checkbox" data-action="toggle-switch" data-entity="${escapeHtml(entities.button_lockout)}" ${st.state === "on" ? "checked" : ""} />
-              <span class="slider"></span>
-            </label>
-          </div>
-        `);
-      }
-    }
-    if (entities.reset_desiccant) {
-      const desSt = this._stateObj(entities.desiccant);
-      const daysNote = desSt && desSt.state !== "unavailable" ? ` (${desSt.state}d left)` : "";
-      const label = this._confirmDesiccantPending
-        ? "Tap Again to Confirm Reset"
-        : `Reset Desiccant Timer${daysNote}`;
-      hwRows.push(`
-        <button type="button" class="outline-btn ${this._confirmDesiccantPending ? "btn-warn" : ""}" data-action="reset-desiccant" data-entity="${escapeHtml(entities.reset_desiccant)}">
-          <ha-icon icon="mdi:refresh"></ha-icon> ${escapeHtml(label)}
-        </button>
-      `);
-    }
-    if (hwRows.length) {
-      groups.push(`
-        <div class="settings-group">
-          <div class="settings-group-title">Hardware & Maintenance</div>
-          ${hwRows.join("")}
-        </div>
-      `);
-    }
-
-    return `
-      <div class="settings-page">
-        <div class="settings-top">
-          <button type="button" class="back-btn" data-action="toggle-settings-page">
-            <ha-icon icon="mdi:arrow-left"></ha-icon>
-            <span>Back</span>
-          </button>
-          <span class="settings-heading">Device Settings</span>
-        </div>
-        ${groups.join("")}
       </div>
     `;
   }
@@ -871,7 +734,6 @@ class HGSmartFeederCard extends HTMLElement {
     const gpp = this._getGramsMultiplier(entities);
     const use24h = Boolean(this._config.use_24h_time);
 
-    // Proportional segmented progress bar
     let barHtml = "";
     if (todayMeals.length > 0 && plannedTotal > 0) {
       let remaining = dispensed;
@@ -890,7 +752,6 @@ class HGSmartFeederCard extends HTMLElement {
       barHtml = `<div class="seg-bar" style="grid-template-columns:1fr"><div class="seg"><div class="seg-fill" style="width:${pct}%"></div></div></div>`;
     }
 
-    // Grams calculation
     const dispensedG =
       todayFoodSt && !Number.isNaN(Number(todayFoodSt.state))
         ? Math.round(Number(todayFoodSt.state) * 10) / 10
@@ -931,7 +792,7 @@ class HGSmartFeederCard extends HTMLElement {
     const nextTimeStr = nextSlot ? formatTimeString(nextSlot.timeRaw, use24h) : "—";
     const nextLbl = nextSlot ? `Next · ${formatCountdown(nextSlot.nextMins)}` : "Next Meal";
     kpis.push(`
-      <button type="button" class="kpi" data-action="focus-schedules">
+      <button type="button" class="kpi" data-action="open-modal" data-modal="schedule" title="Open Feeding Plan">
         <div class="kpi-val"><span class="kpi-main">${escapeHtml(nextTimeStr)}</span></div>
         <div class="kpi-lbl">${escapeHtml(nextLbl)}</div>
       </button>
@@ -1065,56 +926,7 @@ class HGSmartFeederCard extends HTMLElement {
     });
   }
 
-  _renderManualFeed(sec, entities) {
-    if (!entities.feed) return "";
-    const portionsSt = this._stateObj(entities.manual_feed_portions);
-    const feedSt = this._stateObj(entities.feed);
-    const val = portionsSt ? Math.round(Number(portionsSt.state) || 1) : 1;
-    const min = Number(portionsSt?.attributes?.min ?? 1);
-    const max = Number(portionsSt?.attributes?.max ?? 9);
-    const gpp = this._getGramsMultiplier(entities);
-    const lastFed = feedSt ? formatRelativeTime(feedSt.last_changed) : "";
-    const gramsNote =
-      this._config.show_grams && gpp !== null
-        ? ` · ${Math.round(val * gpp * 10) / 10}g`
-        : "";
-
-    const feedBtnLabel = this._confirmFeedPending ? `Tap to Confirm (${val})` : `Feed Now`;
-
-    const bodyHtml = `
-      <div class="manual-feed">
-        <div class="manual-left">
-          <div class="stepper">
-            <button type="button" class="step-btn" data-action="step-manual" data-delta="-1" ${
-              val <= min ? "disabled" : ""
-            } aria-label="Decrease portions">−</button>
-            <div class="step-val">
-              <span class="step-num">${val}</span>
-              <span class="step-unit">${val === 1 ? "portion" : "portions"}${escapeHtml(gramsNote)}</span>
-            </div>
-            <button type="button" class="step-btn" data-action="step-manual" data-delta="1" ${
-              val >= max ? "disabled" : ""
-            } aria-label="Increase portions">+</button>
-          </div>
-          ${lastFed !== "—" ? `<div class="micro-note">Last button press ${escapeHtml(lastFed)}</div>` : ""}
-        </div>
-        <button type="button" class="primary-btn ${this._confirmFeedPending ? "btn-warn" : ""}" data-action="feed-now">
-          <ha-icon icon="mdi:food-drumstick"></ha-icon>
-          <span>${escapeHtml(feedBtnLabel)}</span>
-        </button>
-      </div>
-    `;
-
-    return this._renderSectionWrapper(sec, {
-      title: "Quick Manual Feed",
-      summary: `${val} ${val === 1 ? "portion" : "portions"}${gramsNote}`,
-      showTitleWhenFixed: true,
-      bodyHtml,
-    });
-  }
-
-  _renderSchedules(sec, entities, schedules) {
-    if (!schedules.length) return "";
+  _buildSchedulesListHtml(entities, schedules, showInactive) {
     const gpp = this._getGramsMultiplier(entities);
     const use24h = Boolean(this._config.use_24h_time);
 
@@ -1156,10 +968,7 @@ class HGSmartFeederCard extends HTMLElement {
 
     const activeCount = enriched.filter((x) => x.enabled).length;
     const visible = sorted.filter(
-      (item) =>
-        this._config.show_disabled_schedules ||
-        item.enabled ||
-        this._editingSlot === item.slot
+      (item) => showInactive || item.enabled || this._editingSlot === item.slot
     );
     const hiddenDisabled = sorted.filter((item) => !item.enabled && this._editingSlot !== item.slot);
     const nextAddSlot = enriched.find((item) => !item.enabled)?.slot ?? null;
@@ -1242,22 +1051,34 @@ class HGSmartFeederCard extends HTMLElement {
         ? `<div class="empty-msg">No active meal schedules. Click <strong>+ Add</strong> to configure one.</div>`
         : "";
 
+    return {
+      listHtml: `<div class="sched-list">${rowsHtml}${emptyNotice}</div>`,
+      activeCount,
+      hiddenCount: hiddenDisabled.length,
+      nextAddSlot,
+      summary: nextSlot !== null ? `${activeCount} active · ${formatCountdown(bestMins)}` : `${activeCount} active`,
+    };
+  }
+
+  _renderSchedules(sec, entities, schedules) {
+    if (!schedules.length) return "";
+    const built = this._buildSchedulesListHtml(
+      entities,
+      schedules,
+      Boolean(this._config.show_disabled_schedules)
+    );
     const actionsHtml = [
-      hiddenDisabled.length ? `<span class="micro-note">${hiddenDisabled.length} off</span>` : "",
-      nextAddSlot !== null
-        ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${nextAddSlot}">+ Add</button>`
+      built.hiddenCount ? `<span class="micro-note">${built.hiddenCount} off</span>` : "",
+      built.nextAddSlot !== null
+        ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${built.nextAddSlot}">+ Add</button>`
         : "",
     ].join("");
 
-    const summary = nextSlot !== null
-      ? `${activeCount} active · ${formatCountdown(bestMins)}`
-      : `${activeCount} active`;
-
     return this._renderSectionWrapper(sec, {
       title: "Feeding Schedule",
-      summary,
+      summary: built.summary,
       actionsHtml,
-      bodyHtml: `<div class="sched-list">${rowsHtml}${emptyNotice}</div>`,
+      bodyHtml: built.listHtml,
     });
   }
 
@@ -1310,26 +1131,21 @@ class HGSmartFeederCard extends HTMLElement {
     });
   }
 
-  _renderQuickActions(sec, entities) {
+  _renderQuickActions(sec, entities, schedules) {
     const buttons = [];
-    const sections = this._sections || normalizeSections(this._config);
-    const manualSec = sections.find((s) => s.id === "manual_feed");
-    const schedSec = sections.find((s) => s.id === "schedules");
 
-    if (entities.feed && manualSec?.enabled) {
-      const isOpen = this._isSectionOpen(manualSec);
+    if (entities.feed) {
       buttons.push(`
-        <button type="button" class="qa-btn qa-amber ${isOpen ? "qa-active" : ""}" data-action="qa-toggle" data-section="manual_feed">
+        <button type="button" class="qa-btn qa-amber" data-action="open-modal" data-modal="feed">
           <ha-icon icon="mdi:bowl-mix"></ha-icon>
           <span>Extra Feed</span>
         </button>
       `);
     }
 
-    if (schedSec?.enabled) {
-      const isOpen = this._isSectionOpen(schedSec);
+    if (schedules.length) {
       buttons.push(`
-        <button type="button" class="qa-btn qa-teal ${isOpen ? "qa-active" : ""}" data-action="qa-toggle" data-section="schedules">
+        <button type="button" class="qa-btn qa-teal" data-action="open-modal" data-modal="schedule">
           <ha-icon icon="mdi:calendar-check"></ha-icon>
           <span>Feeding Plan</span>
         </button>
@@ -1358,6 +1174,252 @@ class HGSmartFeederCard extends HTMLElement {
     });
   }
 
+  _renderExtraFeedModal(device, entities) {
+    const portionsSt = this._stateObj(entities.manual_feed_portions);
+    const feedSt = this._stateObj(entities.feed);
+    const min = Number(portionsSt?.attributes?.min ?? 1);
+    const max = Number(portionsSt?.attributes?.max ?? 9);
+    const val = Math.max(min, Math.min(max, Number(this._feedModalPortions) || 1));
+    const gpp = this._getGramsMultiplier(entities);
+    const gramsNote =
+      this._config.show_grams && gpp !== null
+        ? `${Math.round(val * gpp * 10) / 10}g`
+        : "";
+    const lastFed = feedSt ? formatRelativeTime(feedSt.last_changed) : "—";
+    const presets = [...new Set([1, 2, 3, max])].filter((n) => n >= min && n <= max);
+    const feederName = this._config.title || device?.name_by_user || device?.name || "Feeder";
+    const dispenseLabel = this._confirmFeedPending
+      ? `Tap to Confirm (${val} ${val === 1 ? "portion" : "portions"})`
+      : `Dispense ${val} ${val === 1 ? "Portion" : "Portions"}`;
+
+    return `
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Extra Feed</div>
+          <div class="modal-sub">${escapeHtml(feederName)} · Max ${max} portions</div>
+        </div>
+        <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close"><ha-icon icon="mdi:close"></ha-icon></button>
+      </div>
+      <div class="feed-modal-body">
+        <div class="modal-stepper">
+          <button type="button" class="step-btn big-step" data-action="modal-step-feed" data-delta="-1" ${
+            val <= min ? "disabled" : ""
+          }>−</button>
+          <div class="modal-step-center">
+            <div class="modal-step-num">${val}</div>
+            <div class="modal-step-unit">${val === 1 ? "portion" : "portions"}${
+              gramsNote ? ` · ${escapeHtml(gramsNote)}` : ""
+            }</div>
+          </div>
+          <button type="button" class="step-btn big-step" data-action="modal-step-feed" data-delta="1" ${
+            val >= max ? "disabled" : ""
+          }>+</button>
+        </div>
+        <div class="preset-row">
+          ${presets
+            .map(
+              (n) =>
+                `<button type="button" class="preset-btn ${n === val ? "preset-active" : ""}" data-action="modal-preset-feed" data-val="${n}">${n}${
+                  n === max ? " (max)" : ""
+                }</button>`
+            )
+            .join("")}
+        </div>
+        ${lastFed !== "—" ? `<div class="micro-note" style="text-align:center">Last manual trigger ${escapeHtml(lastFed)}</div>` : ""}
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="ghost-btn" data-action="close-modal">Cancel</button>
+        <button type="button" class="primary-btn ${this._confirmFeedPending ? "btn-warn" : ""}" data-action="modal-dispense">
+          <ha-icon icon="mdi:food-drumstick"></ha-icon>
+          <span>${escapeHtml(dispenseLabel)}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  _renderScheduleModal(entities, schedules) {
+    const built = this._buildSchedulesListHtml(entities, schedules, this._modalShowInactive);
+    return `
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Feeding Plan</div>
+          <div class="modal-sub">${escapeHtml(built.summary)}</div>
+        </div>
+        <div class="sec-actions">
+          ${
+            built.nextAddSlot !== null
+              ? `<button type="button" class="chip-btn" data-action="add-schedule" data-slot="${built.nextAddSlot}">+ Add</button>`
+              : ""
+          }
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close"><ha-icon icon="mdi:close"></ha-icon></button>
+        </div>
+      </div>
+      <label class="modal-filter">
+        <input type="checkbox" data-action="toggle-modal-inactive" ${this._modalShowInactive ? "checked" : ""} />
+        <span>Show inactive schedule slots (${built.hiddenCount})</span>
+      </label>
+      <div class="modal-scroll">${built.listHtml}</div>
+    `;
+  }
+
+  _renderSettingsModal(entities) {
+    const groups = [];
+
+    const lidControls = [];
+    const modeSt = this._stateObj(entities.lid_mode);
+    const speedSt = this._stateObj(entities.lid_close_speed);
+    const delaySt = this._stateObj(entities.lid_close_delay);
+    const isAlwaysOpen = modeSt?.state === "Always Open";
+
+    if (modeSt) {
+      const opts = modeSt.attributes?.options || [];
+      lidControls.push(`
+        <label class="ctrl-field">
+          <span class="ctrl-label">Lid Mode</span>
+          <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(entities.lid_mode)}">
+            ${opts
+              .map(
+                (o) =>
+                  `<option value="${escapeHtml(o)}" ${o === modeSt.state ? "selected" : ""}>${escapeHtml(o)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+      `);
+    }
+    if (speedSt && !isAlwaysOpen) {
+      const opts = speedSt.attributes?.options || [];
+      lidControls.push(`
+        <label class="ctrl-field">
+          <span class="ctrl-label">Lid Close Speed</span>
+          <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(entities.lid_close_speed)}">
+            ${opts
+              .map(
+                (o) =>
+                  `<option value="${escapeHtml(o)}" ${o === speedSt.state ? "selected" : ""}>${escapeHtml(o)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+      `);
+    }
+    if (delaySt && !isAlwaysOpen) {
+      lidControls.push(`
+        <label class="ctrl-field">
+          <span class="ctrl-label">Lid Close Delay (s)</span>
+          <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.lid_close_delay)}" min="${delaySt.attributes?.min ?? 1}" max="${delaySt.attributes?.max ?? 15}" step="1" value="${escapeHtml(delaySt.state)}" />
+        </label>
+      `);
+    }
+    if (lidControls.length) {
+      groups.push(`
+        <div class="settings-group">
+          <div class="settings-group-title">RFID Lid Configuration</div>
+          <div class="ctrl-grid">${lidControls.join("")}</div>
+        </div>
+      `);
+    }
+
+    const feedConfigControls = [];
+    const mealCallEid = entities.meal_call || entities.meal_call_sound;
+    if (mealCallEid) {
+      const st = this._stateObj(mealCallEid);
+      if (st) {
+        const opts = st.attributes?.options || [];
+        feedConfigControls.push(`
+          <label class="ctrl-field">
+            <span class="ctrl-label">Meal Call</span>
+            <select class="ctrl-select" data-action="select-option" data-entity="${escapeHtml(mealCallEid)}">
+              ${opts
+                .map(
+                  (o) =>
+                    `<option value="${escapeHtml(o)}" ${o === st.state ? "selected" : ""}>${escapeHtml(o)}</option>`
+                )
+                .join("")}
+            </select>
+          </label>
+        `);
+      }
+    }
+    if (entities.grams_per_portion) {
+      const st = this._stateObj(entities.grams_per_portion);
+      if (st) {
+        feedConfigControls.push(`
+          <label class="ctrl-field">
+            <span class="ctrl-label">Grams per Portion (g)</span>
+            <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.grams_per_portion)}" min="${st.attributes?.min ?? 0.1}" max="${st.attributes?.max ?? 100}" step="${st.attributes?.step ?? 0.1}" value="${escapeHtml(st.state)}" />
+          </label>
+        `);
+      }
+    }
+    if (entities.set_food_remaining) {
+      const st = this._stateObj(entities.set_food_remaining);
+      if (st && st.state !== "unavailable") {
+        feedConfigControls.push(`
+          <label class="ctrl-field">
+            <span class="ctrl-label">Food Remaining (%)</span>
+            <input type="number" class="ctrl-input" data-action="set-number" data-entity="${escapeHtml(entities.set_food_remaining)}" min="0" max="100" step="1" value="${escapeHtml(st.state)}" />
+          </label>
+        `);
+      }
+    }
+    if (feedConfigControls.length) {
+      groups.push(`
+        <div class="settings-group">
+          <div class="settings-group-title">Audio & Feeding Calibration</div>
+          <div class="ctrl-grid">${feedConfigControls.join("")}</div>
+        </div>
+      `);
+    }
+
+    const hwRows = [];
+    if (entities.button_lockout) {
+      const st = this._stateObj(entities.button_lockout);
+      if (st && st.state !== "unavailable") {
+        hwRows.push(`
+          <div class="toggle-row">
+            <span>Physical Button Lockout</span>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-switch" data-entity="${escapeHtml(entities.button_lockout)}" ${st.state === "on" ? "checked" : ""} />
+              <span class="slider"></span>
+            </label>
+          </div>
+        `);
+      }
+    }
+    if (entities.reset_desiccant) {
+      const desSt = this._stateObj(entities.desiccant);
+      const daysNote = desSt && desSt.state !== "unavailable" ? ` (${desSt.state}d left)` : "";
+      const label = this._confirmDesiccantPending
+        ? "Tap Again to Confirm Reset"
+        : `Reset Desiccant Timer${daysNote}`;
+      hwRows.push(`
+        <button type="button" class="outline-btn ${this._confirmDesiccantPending ? "btn-warn" : ""}" data-action="reset-desiccant" data-entity="${escapeHtml(entities.reset_desiccant)}">
+          <ha-icon icon="mdi:refresh"></ha-icon> ${escapeHtml(label)}
+        </button>
+      `);
+    }
+    if (hwRows.length) {
+      groups.push(`
+        <div class="settings-group">
+          <div class="settings-group-title">Hardware & Maintenance</div>
+          ${hwRows.join("")}
+        </div>
+      `);
+    }
+
+    return `
+      <div class="modal-head">
+        <div>
+          <div class="modal-title">Device Settings</div>
+          <div class="modal-sub">Configuration & calibration</div>
+        </div>
+        <button type="button" class="icon-btn" data-action="close-modal" aria-label="Close"><ha-icon icon="mdi:close"></ha-icon></button>
+      </div>
+      <div class="modal-scroll">${groups.join("")}</div>
+    `;
+  }
+
   _bindEvents(resolved) {
     const root = this.shadowRoot;
     if (!root) return;
@@ -1368,12 +1430,92 @@ class HGSmartFeederCard extends HTMLElement {
       });
     });
 
-    root.querySelectorAll('[data-action="toggle-settings-page"]').forEach((btn) => {
+    root.querySelectorAll('[data-action="open-modal"]').forEach((btn) => {
       btn.addEventListener("click", () => {
-        this._settingsOpen = !this._settingsOpen;
+        this._openModal(btn.getAttribute("data-modal"), resolved);
+      });
+    });
+
+    root.querySelectorAll('[data-action="close-modal"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._closeModal(resolved);
+      });
+    });
+
+    const dlg = root.getElementById("hg-dialog");
+    if (dlg) {
+      dlg.addEventListener("click", (ev) => {
+        if (ev.target === dlg) {
+          this._closeModal(resolved);
+        }
+      });
+      dlg.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        this._closeModal(resolved);
+      });
+    }
+
+    root.querySelectorAll('[data-action="modal-step-feed"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const st = this._stateObj(resolved.entities.manual_feed_portions);
+        const min = Number(st?.attributes?.min ?? 1);
+        const max = Number(st?.attributes?.max ?? 9);
+        const delta = Number(btn.getAttribute("data-delta"));
+        this._feedModalPortions = Math.max(min, Math.min(max, (this._feedModalPortions || 1) + delta));
+        this._confirmFeedPending = false;
         this._render(resolved);
       });
     });
+
+    root.querySelectorAll('[data-action="modal-preset-feed"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._feedModalPortions = Number(btn.getAttribute("data-val")) || 1;
+        this._confirmFeedPending = false;
+        this._render(resolved);
+      });
+    });
+
+    const dispenseBtn = root.querySelector('[data-action="modal-dispense"]');
+    if (dispenseBtn) {
+      dispenseBtn.addEventListener("click", async () => {
+        if (this._config.confirm_manual_feed && !this._confirmFeedPending) {
+          this._confirmFeedPending = true;
+          clearTimeout(this._confirmFeedTimer);
+          this._confirmFeedTimer = setTimeout(() => {
+            this._confirmFeedPending = false;
+            this._render();
+          }, 3500);
+          this._render(resolved);
+          return;
+        }
+        const portions = Number(this._feedModalPortions) || 1;
+        this._closeModal(resolved);
+        if (resolved.deviceId) {
+          await this._callService("hgsmart", "feed", {
+            device_id: resolved.deviceId,
+            portions,
+          });
+        } else if (resolved.entities.feed) {
+          if (resolved.entities.manual_feed_portions) {
+            await this._callService("number", "set_value", {
+              entity_id: resolved.entities.manual_feed_portions,
+              value: portions,
+            });
+          }
+          await this._callService("button", "press", {
+            entity_id: resolved.entities.feed,
+          });
+        }
+      });
+    }
+
+    const inactiveChk = root.querySelector('[data-action="toggle-modal-inactive"]');
+    if (inactiveChk) {
+      inactiveChk.addEventListener("change", () => {
+        this._modalShowInactive = inactiveChk.checked;
+        this._render(resolved);
+      });
+    }
 
     root.querySelectorAll('[data-action="toggle-section"]').forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1384,66 +1526,6 @@ class HGSmartFeederCard extends HTMLElement {
         this._render(resolved);
       });
     });
-
-    root.querySelectorAll('[data-action="qa-toggle"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const secId = btn.getAttribute("data-section");
-        const sec = (this._sections || []).find((s) => s.id === secId);
-        if (!sec) return;
-        if (sec.collapsible) {
-          this._sectionOpen.set(secId, !this._isSectionOpen(sec));
-          this._render(resolved);
-        } else {
-          root.querySelector(`[data-section="${secId}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-      });
-    });
-
-    const focusSchedBtn = root.querySelector('[data-action="focus-schedules"]');
-    if (focusSchedBtn) {
-      focusSchedBtn.addEventListener("click", () => {
-        const sec = (this._sections || []).find((s) => s.id === "schedules");
-        if (sec && sec.collapsible) {
-          this._sectionOpen.set("schedules", !this._isSectionOpen(sec));
-          this._render(resolved);
-        }
-      });
-    }
-
-    root.querySelectorAll('[data-action="step-manual"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const eid = resolved.entities.manual_feed_portions;
-        const st = this._stateObj(eid);
-        if (!st) return;
-        const delta = Number(btn.getAttribute("data-delta"));
-        const cur = Math.round(Number(st.state) || 1);
-        const min = Number(st.attributes?.min ?? 1);
-        const max = Number(st.attributes?.max ?? 9);
-        const next = Math.max(min, Math.min(max, cur + delta));
-        if (next !== cur) {
-          this._callService("number", "set_value", { entity_id: eid, value: next });
-        }
-      });
-    });
-
-    const feedBtn = root.querySelector('[data-action="feed-now"]');
-    if (feedBtn) {
-      feedBtn.addEventListener("click", () => {
-        if (this._config.confirm_manual_feed && !this._confirmFeedPending) {
-          this._confirmFeedPending = true;
-          clearTimeout(this._confirmFeedTimer);
-          this._confirmFeedTimer = setTimeout(() => {
-            this._confirmFeedPending = false;
-            this._render();
-          }, 3500);
-          this._render();
-          return;
-        }
-        clearTimeout(this._confirmFeedTimer);
-        this._confirmFeedPending = false;
-        this._callService("button", "press", { entity_id: resolved.entities.feed });
-      });
-    }
 
     root.querySelectorAll('[data-action="press-button"]').forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1507,7 +1589,9 @@ class HGSmartFeederCard extends HTMLElement {
       addBtn.addEventListener("click", async () => {
         const slot = Number(addBtn.getAttribute("data-slot"));
         const s = resolved.schedules.find((x) => x.slot === slot);
-        this._sectionOpen.set("schedules", true);
+        if (this._activeModal !== "schedule") {
+          this._sectionOpen.set("schedules", true);
+        }
         if (s?.enabled) {
           await this._callService("switch", "turn_on", { entity_id: s.enabled });
         }
@@ -1638,14 +1722,12 @@ class HGSmartFeederCard extends HTMLElement {
         return this._renderMealProgress(sec, entities, schedules);
       case "eating_stats":
         return this._renderEatingStats(sec, entities);
-      case "manual_feed":
-        return this._renderManualFeed(sec, entities);
       case "schedules":
         return this._renderSchedules(sec, entities, schedules);
       case "activity_log":
         return this._renderActivityLog(sec, entities);
       case "quick_actions":
-        return this._renderQuickActions(sec, entities);
+        return this._renderQuickActions(sec, entities, schedules);
       default:
         return "";
     }
@@ -1679,23 +1761,42 @@ class HGSmartFeederCard extends HTMLElement {
     }
 
     const sections = this._sections || normalizeSections(this._config);
-    const contentHtml = this._settingsOpen
-      ? this._renderSettingsPage(resolved.entities)
-      : sections
-          .filter((sec) => sec.enabled)
-          .map((sec) => this._renderSectionById(sec, resolved))
-          .join("");
+    const bodyHtml = sections
+      .filter((sec) => sec.enabled)
+      .map((sec) => this._renderSectionById(sec, resolved))
+      .join("");
+
+    let modalInner = "";
+    if (this._activeModal === "feed") {
+      modalInner = this._renderExtraFeedModal(resolved.device, resolved.entities);
+    } else if (this._activeModal === "schedule") {
+      modalInner = this._renderScheduleModal(resolved.entities, resolved.schedules);
+    } else if (this._activeModal === "settings") {
+      modalInner = this._renderSettingsModal(resolved.entities);
+    }
+
+    const modalHtml = modalInner
+      ? `<dialog class="hg-modal" id="hg-dialog"${inlineCardStyle}><div class="modal-card">${modalInner}</div></dialog>`
+      : "";
 
     this.shadowRoot.innerHTML = `
       <style>${CARD_STYLES}</style>
       <ha-card${inlineCardStyle}>
         <div class="card-pad">
           ${this._renderHeader(resolved.device, resolved.entities)}
-          ${contentHtml}
+          ${bodyHtml}
         </div>
       </ha-card>
+      ${modalHtml}
     `;
     this._bindEvents(resolved);
+
+    if (modalInner) {
+      const dlg = this.shadowRoot.getElementById("hg-dialog");
+      if (dlg && !dlg.open) {
+        dlg.showModal();
+      }
+    }
   }
 }
 
@@ -1783,9 +1884,7 @@ const CARD_STYLES = `
     font-size: 0.78rem;
     color: var(--secondary-text-color);
   }
-  .sep {
-    opacity: 0.45;
-  }
+  .sep { opacity: 0.45; }
   .st-token {
     display: inline-flex;
     align-items: center;
@@ -1797,17 +1896,9 @@ const CARD_STYLES = `
     color: inherit;
     cursor: pointer;
   }
-  .st-token:hover {
-    color: var(--primary-text-color);
-  }
-  .st-danger {
-    color: var(--error-color, #ef4444);
-    font-weight: 600;
-  }
-  .st-accent {
-    color: var(--hg-accent);
-    font-weight: 600;
-  }
+  .st-token:hover { color: var(--primary-text-color); }
+  .st-danger { color: var(--error-color, #ef4444); font-weight: 600; }
+  .st-accent { color: var(--hg-accent); font-weight: 600; }
   .dot {
     width: 7px;
     height: 7px;
@@ -1849,9 +1940,7 @@ const CARD_STYLES = `
     gap: 8px;
     margin-bottom: 8px;
   }
-  .sec-head-collapsed {
-    margin-bottom: 0;
-  }
+  .sec-head-collapsed { margin-bottom: 0; }
   .accordion-btn {
     flex: 1;
     min-width: 0;
@@ -1978,14 +2067,8 @@ const CARD_STYLES = `
     color: var(--hg-stats);
     font-variant-numeric: tabular-nums;
   }
-  .eat-num small {
-    font-size: 0.78rem;
-    font-weight: 500;
-  }
-  .eat-lbl {
-    font-size: 0.75rem;
-    color: var(--secondary-text-color);
-  }
+  .eat-num small { font-size: 0.78rem; font-weight: 500; }
+  .eat-lbl { font-size: 0.75rem; color: var(--secondary-text-color); }
   .bowl-card {
     display: flex;
     align-items: center;
@@ -2020,10 +2103,7 @@ const CARD_STYLES = `
     cursor: pointer;
     color: var(--primary-text-color);
   }
-  .bowl-lbl {
-    font-size: 0.72rem;
-    color: var(--secondary-text-color);
-  }
+  .bowl-lbl { font-size: 0.72rem; color: var(--secondary-text-color); }
   .bowl-val {
     font-size: 1.05rem;
     font-weight: 700;
@@ -2044,54 +2124,19 @@ const CARD_STYLES = `
     color: var(--secondary-text-color);
     cursor: pointer;
   }
-  .mini-stat strong {
-    color: var(--primary-text-color);
-    font-weight: 600;
-  }
-  .manual-feed {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .manual-left {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .stepper {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: var(--secondary-background-color, rgba(128,128,128,0.1));
-    border-radius: 10px;
-    padding: 4px;
-  }
+  .mini-stat strong { color: var(--primary-text-color); font-weight: 600; }
   .step-btn {
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border: none;
     border-radius: 8px;
     background: var(--card-background-color, #fff);
     color: var(--primary-text-color);
-    font-size: 1.1rem;
-    font-weight: 600;
+    font-size: 1.15rem;
+    font-weight: 700;
     cursor: pointer;
   }
-  .step-btn:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-  .step-val {
-    display: flex;
-    align-items: baseline;
-    gap: 4px;
-    padding: 0 6px;
-    font-variant-numeric: tabular-nums;
-  }
-  .step-num { font-size: 1.05rem; font-weight: 700; }
-  .step-unit { font-size: 0.78rem; color: var(--secondary-text-color); }
+  .step-btn:disabled { opacity: 0.35; cursor: default; }
   .primary-btn {
     display: inline-flex;
     align-items: center;
@@ -2106,10 +2151,7 @@ const CARD_STYLES = `
     cursor: pointer;
     --mdc-icon-size: 18px;
   }
-  .btn-warn {
-    background: var(--warning-color, #ef6c00);
-    color: #fff;
-  }
+  .btn-warn { background: var(--warning-color, #ef6c00); color: #fff; }
   .compact-btn { padding: 6px 14px; font-size: 0.82rem; }
   .chip-btn, .ghost-btn, .outline-btn {
     display: inline-flex;
@@ -2142,15 +2184,8 @@ const CARD_STYLES = `
     cursor: pointer;
     text-align: left;
   }
-  .micro-note {
-    font-size: 0.75rem;
-    color: var(--secondary-text-color);
-  }
-  .sched-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
+  .micro-note { font-size: 0.75rem; color: var(--secondary-text-color); }
+  .sched-list { display: flex; flex-direction: column; gap: 6px; }
   .sched-item {
     border-radius: 10px;
     border: 1px solid var(--divider-color, rgba(128,128,128,0.18));
@@ -2208,10 +2243,7 @@ const CARD_STYLES = `
     font-size: 0.78rem;
     color: var(--secondary-text-color);
   }
-  .weekday-pills {
-    display: inline-flex;
-    gap: 2px;
-  }
+  .weekday-pills { display: inline-flex; gap: 2px; }
   .day-pill {
     width: 17px;
     height: 17px;
@@ -2261,16 +2293,8 @@ const CARD_STYLES = `
     color: var(--primary-text-color);
     font-size: 0.85rem;
   }
-  .edit-row {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .edit-days {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
+  .edit-row { display: flex; flex-direction: column; gap: 5px; }
+  .edit-days { display: flex; gap: 4px; flex-wrap: wrap; }
   .day-toggle {
     width: 28px;
     height: 28px;
@@ -2287,11 +2311,7 @@ const CARD_STYLES = `
     border-color: var(--hg-accent);
     color: var(--text-primary-color, #fff);
   }
-  .edit-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
+  .edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .switch {
     position: relative;
     display: inline-block;
@@ -2319,16 +2339,9 @@ const CARD_STYLES = `
     border-radius: 50%;
     transition: 0.2s;
   }
-  .switch input:checked + .slider {
-    background: var(--hg-accent);
-  }
-  .switch input:checked + .slider::before {
-    transform: translateX(18px);
-  }
-  .timeline {
-    display: flex;
-    flex-direction: column;
-  }
+  .switch input:checked + .slider { background: var(--hg-accent); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .timeline { display: flex; flex-direction: column; }
   .tl-row {
     display: grid;
     grid-template-columns: 62px 28px 1fr;
@@ -2380,19 +2393,9 @@ const CARD_STYLES = `
     background: color-mix(in srgb, var(--success-color, #22c55e) 20%, transparent);
     color: var(--success-color, #22c55e);
   }
-  .tl-left {
-    background: color-mix(in srgb, #f59e0b 24%, transparent);
-    color: #f59e0b;
-  }
-  .tl-right {
-    background: color-mix(in srgb, #06b6d4 24%, transparent);
-    color: #06b6d4;
-  }
-  .tl-desc {
-    font-size: 0.81rem;
-    color: var(--primary-text-color);
-    padding: 4px 0;
-  }
+  .tl-left { background: color-mix(in srgb, #f59e0b 24%, transparent); color: #f59e0b; }
+  .tl-right { background: color-mix(in srgb, #06b6d4 24%, transparent); color: #06b6d4; }
+  .tl-desc { font-size: 0.81rem; color: var(--primary-text-color); padding: 4px 0; }
   .qa-bar {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(95px, 1fr));
@@ -2425,40 +2428,125 @@ const CARD_STYLES = `
     color: var(--info-color, #38bdf8);
     border-color: color-mix(in srgb, var(--info-color, #38bdf8) 35%, transparent);
   }
-  .qa-active {
-    background: color-mix(in srgb, var(--hg-accent) 16%, transparent);
-    border-color: var(--hg-accent);
+  dialog.hg-modal {
+    border: none;
+    padding: 0;
+    background: transparent;
+    max-width: min(460px, calc(100vw - 24px));
+    width: 100%;
+    color: var(--primary-text-color);
   }
-  .settings-page {
-    border-top: 1px solid var(--divider-color, rgba(128,128,128,0.16));
-    padding-top: 12px;
+  dialog.hg-modal::backdrop {
+    background: rgba(0, 0, 0, 0.58);
+    backdrop-filter: blur(3px);
+  }
+  .modal-card {
+    background: var(--ha-card-background, var(--card-background-color, #1e293b));
+    border: 1px solid var(--ha-card-border-color, var(--divider-color, rgba(128,128,128,0.25)));
+    border-radius: var(--ha-card-border-radius, 16px);
+    padding: 18px;
     display: flex;
     flex-direction: column;
     gap: 14px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
   }
-  .settings-top {
+  .modal-head {
     display: flex;
-    align-items: center;
+    justify-content: space-between;
+    align-items: flex-start;
     gap: 10px;
   }
-  .back-btn {
+  .modal-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--primary-text-color);
+  }
+  .modal-sub {
+    font-size: 0.78rem;
+    color: var(--secondary-text-color);
+    margin-top: 2px;
+  }
+  .modal-scroll {
+    max-height: min(65vh, 520px);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-right: 2px;
+  }
+  .modal-filter {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    font-size: 0.78rem;
+    color: var(--secondary-text-color);
+    cursor: pointer;
+  }
+  .feed-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 6px 0;
+  }
+  .modal-stepper {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    padding: 14px;
+    border-radius: 14px;
+    background: var(--secondary-background-color, rgba(128,128,128,0.1));
+  }
+  .big-step {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    font-size: 1.35rem;
+  }
+  .modal-step-center {
+    text-align: center;
+    min-width: 110px;
+  }
+  .modal-step-num {
+    font-size: 2rem;
+    font-weight: 800;
+    line-height: 1.1;
+    color: var(--primary-text-color);
+    font-variant-numeric: tabular-nums;
+  }
+  .modal-step-unit {
+    font-size: 0.82rem;
+    color: var(--secondary-text-color);
+    margin-top: 2px;
+  }
+  .preset-row {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .preset-btn {
     border: 1px solid var(--divider-color, rgba(128,128,128,0.28));
     background: var(--secondary-background-color, rgba(128,128,128,0.08));
     color: var(--primary-text-color);
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 0.8rem;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 0.78rem;
     font-weight: 600;
     cursor: pointer;
-    --mdc-icon-size: 16px;
   }
-  .settings-heading {
-    font-size: 0.98rem;
-    font-weight: 700;
-    color: var(--primary-text-color);
+  .preset-active {
+    border-color: var(--hg-accent);
+    background: color-mix(in srgb, var(--hg-accent) 18%, transparent);
+    color: var(--hg-accent);
+  }
+  .modal-foot {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 10px;
+    border-top: 1px solid var(--divider-color, rgba(128,128,128,0.16));
+    padding-top: 12px;
   }
   .settings-group {
     display: flex;
@@ -2466,10 +2554,10 @@ const CARD_STYLES = `
     gap: 8px;
     padding: 10px 12px;
     border-radius: 10px;
-    background: var(--secondary-background-color, rgba(128,128,128,0.06));
+    background: var(--secondary-background-color, rgba(128,128,128,0.08));
   }
   .settings-group-title {
-    font-size: 0.78rem;
+    font-size: 0.76rem;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
@@ -2541,8 +2629,8 @@ const EDITOR_LABELS = {
   accent_color: "Primary Accent Color",
   stats_color: "Eating Stats Accent Color",
   show_grams: "Show Weight Estimates (grams)",
-  confirm_manual_feed: "Require Two-Tap Feed Confirmation",
-  show_disabled_schedules: "Show Inactive Schedule Slots",
+  confirm_manual_feed: "Require Extra Confirmation in Feed Modal",
+  show_disabled_schedules: "Show Inactive Slots by Default in Feeding Plan",
   use_24h_time: "Use 24-Hour Time Format",
   activity_log_limit: "Activity Timeline Max Rows",
 };
@@ -2742,7 +2830,7 @@ class HGSmartFeederCardEditor extends HTMLElement {
             <span class="ed-title">2. Section Order & Expandability</span>
             <button type="button" class="ed-reset" id="reset-sections">Reset Default</button>
           </div>
-          <p class="ed-hint">Drag rows or use arrows to reorder. Device Settings live under the top-right gear icon.</p>
+          <p class="ed-hint">Drag rows or use arrows to reorder. Extra Feed, Feeding Plan, and Device Settings (⚙️) open as clean modals.</p>
           <div class="sec-editor-list" id="sections-list"></div>
         </div>
 
@@ -2917,6 +3005,6 @@ if (!window.customCards.some((card) => card.type === CARD_TYPE)) {
     name: "HGSmart Pet Feeder",
     preview: true,
     description:
-      "Customizable card for HGSmart S25/S30/SF35 feeders with segmented progress, pet avatar, theme-aware colors, schedules, and consolidated settings.",
+      "Customizable card for HGSmart S25/S30/SF35 feeders with segmented progress, pet avatar, theme-aware colors, and modal Extra Feed / Feeding Plan / Settings.",
   });
 }
