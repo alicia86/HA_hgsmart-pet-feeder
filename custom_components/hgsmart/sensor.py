@@ -260,15 +260,30 @@ class HGSmartEatingCountSensor(HGSmartSensorBase):
     @property
     def native_value(self) -> int | None:
         """Return the state of the sensor."""
-        device_data = self.coordinator.data.get(self.device_id)
-        if device_data and device_data.get("stats"):
-            eating = device_data["stats"].get("eating")
-            if isinstance(eating, list):
-                for item in eating:
-                    if isinstance(item, dict) and item.get("type") == self.bowl_type:
-                        time_val = item.get("time")
-                        return int(time_val) if time_val is not None else None
-        return None
+        device_data = (self.coordinator.data or {}).get(self.device_id)
+        if not device_data:
+            return None
+        stats = device_data.get("stats")
+        if not isinstance(stats, dict) or not stats:
+            return None
+        eating = stats.get("eating")
+        if eating is None:
+            return 0
+        if not isinstance(eating, list):
+            return None
+        for item in eating:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type")) != str(self.bowl_type):
+                continue
+            time_val = item.get("time")
+            if time_val is None:
+                return None
+            try:
+                return int(time_val)
+            except (TypeError, ValueError):
+                return None
+        return 0
 
 
 class HGSmartEatingDurationSensor(HGSmartSensorBase):
@@ -309,13 +324,15 @@ class HGSmartEatingDurationSensor(HGSmartSensorBase):
     @property
     def native_value(self) -> int | None:
         """Return cumulative eating duration for this bowl (seconds)."""
-        device_data = self.coordinator.data.get(self.device_id)
+        device_data = (self.coordinator.data or {}).get(self.device_id)
         if not device_data:
             return None
         stats = device_data.get("stats")
-        if not isinstance(stats, dict):
+        if not isinstance(stats, dict) or not stats:
             return None
         eating = stats.get("eating")
+        if eating is None:
+            return 0
         if not isinstance(eating, list):
             return None
         for item in eating:
@@ -330,7 +347,7 @@ class HGSmartEatingDurationSensor(HGSmartSensorBase):
                 return int(duration_val)
             except (TypeError, ValueError):
                 return None
-        return None
+        return 0
 
 
 class HGSmartTodayEventsSensor(HGSmartSensorBase):

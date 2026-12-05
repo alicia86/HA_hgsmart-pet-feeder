@@ -522,3 +522,47 @@ async def test_sf35_entities_register_without_attributes_and_recover(
     assert state(hass, "select.feeder_lid_mode") == "Always Open"
     assert state(hass, "select.feeder_lid_close_speed") == "Fast"
     assert state(hass, "number.feeder_lid_close_delay") == "1"
+
+
+async def test_eating_sensors_reset_to_zero_when_today_list_is_empty(
+    hass, sf35, clock, setup_integration
+):
+    """After local midnight, an empty eating list means 0 visits / 0s, not unknown."""
+    sf35.stats[FEEDER]["eating"] = []
+    await setup_integration()
+    assert state(hass, "sensor.feeder_eating_count") == "0"
+    assert state(hass, "sensor.feeder_eating_duration") == "0"
+
+
+async def test_dual_bowl_unvisited_bowl_reports_zero(
+    hass, cloud, clock, setup_integration
+):
+    """On a dual-bowl feeder, an unvisited bowl reports 0 rather than unknown."""
+    cloud.stats[FEEDER]["eating"] = [{"type": "1", "time": 2, "duration": 65}]
+    await setup_integration()
+    assert state(hass, "sensor.feeder_left_bowl_eating_count") == "2"
+    assert state(hass, "sensor.feeder_left_bowl_eating_duration") == "65"
+    assert state(hass, "sensor.feeder_right_bowl_eating_count") == "0"
+    assert state(hass, "sensor.feeder_right_bowl_eating_duration") == "0"
+
+
+async def test_eating_sensors_reset_to_zero_when_eating_is_null(
+    hass, sf35, clock, setup_integration
+):
+    """If the API returns eating=None inside a valid stats dict, treat today's stats as 0."""
+    sf35.stats[FEEDER]["eating"] = None
+    await setup_integration()
+    assert state(hass, "sensor.feeder_eating_count") == "0"
+    assert state(hass, "sensor.feeder_eating_duration") == "0"
+
+
+async def test_eating_sensors_stay_unknown_when_stats_missing(
+    hass, sf35, clock, setup_integration
+):
+    """If stats or eating list are missing/invalid, preserve unknown instead of resetting to 0."""
+    coordinator = await setup_integration()
+    sf35.api.get_feeder_stats.side_effect = None
+    sf35.api.get_feeder_stats.return_value = None
+    await poll(hass, coordinator)
+    assert state(hass, "sensor.feeder_eating_count") == STATE_UNKNOWN
+    assert state(hass, "sensor.feeder_eating_duration") == STATE_UNKNOWN

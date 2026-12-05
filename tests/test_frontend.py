@@ -12,19 +12,20 @@ from custom_components.hgsmart.frontend import (
 
 
 def test_card_asset_exists() -> None:
-    """Bundled Lovelace card ES module exists and registers hgsmart-feeder-card."""
+    """Bundled Lovelace card ES modules exist and register expected elements."""
     assert CARD_PATH.is_file()
     source = CARD_PATH.read_text(encoding="utf-8")
-    assert "hgsmart-feeder-card" in source
-    assert "hgsmart-feeder-card-editor" in source
+    assert "hgsmart-feeder-card-mini" in source
     for symbol in (
+        "getConfigElement",
+        "ha-form",
         "DEFAULT_SECTIONS",
         "normalizeSections",
-        "resolveColor",
         "meal_progress",
         "quick_actions",
         "showModal",
-        "_renderExtraFeedModal",
+        "_renderFeedModal",
+        "_mountSettingsCard",
     ):
         assert symbol in source
 
@@ -37,7 +38,7 @@ async def test_register_frontend_skips_when_http_missing(hass) -> None:
 
 
 async def test_register_frontend_registers_static_path_and_js_once(hass) -> None:
-    """Static path and extra JS module URL are registered idempotently."""
+    """Static paths and extra JS module URLs are registered idempotently."""
     hass.http = MagicMock()
     hass.http.async_register_static_paths = AsyncMock()
 
