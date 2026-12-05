@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN
 
 CARD_URL = f"/{DOMAIN}/hgsmart-feeder-card.js"
-CARD_VERSION = "0.1.0-dev20261205.6"
+CARD_VERSION = "0.1.0-dev20261205.7"
 CARD_PATH = Path(__file__).parent / "frontend" / "hgsmart-feeder-card.js"
 _REGISTERED_KEY = f"{DOMAIN}_frontend_registered"
 
